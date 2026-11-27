@@ -16,3 +16,4 @@ carla_gym/checkpoints/ppo/*.zip
 # Descomente abaixo se NÃO quiser versionar gráficos, CSVs ou tabelas Q
 # carla_gym/logs/
 # carla_gym/checkpoints/qlearning/*.npy
+.vscode/
