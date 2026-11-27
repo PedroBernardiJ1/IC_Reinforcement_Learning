@@ -212,13 +212,13 @@ def main():
         print("\nInstanciando modelo PPO...")
 
         modelo = PPO(
-            policy="CnnPolicy",
-            env=env,
-            verbose=1,
-            learning_rate=0.0003,
-            n_steps=1024,      # Quantidade de passos coletados antes de cada atualização da rede
-            batch_size=64,
-            ent_coef=0.01      # Incentiva exploração contínua para evitar travar em ótimo local antes da curva
+            policy = "CnnPolicy",
+            env = env,
+            verbose = 1,
+            learning_rate = 0.0002,  # Atualizações suaves na CNN
+            n_steps = 2048,          # Passos por episódio (1024 deixou o aprendizado muito instável)
+            batch_size = 64,
+            ent_coef = 0.005         # Exploração moderada para não bagunçar a direção
         )
 
         # Salva uma cópia de segurança automaticamente a cada 5.000 passos
@@ -252,12 +252,19 @@ def main():
 
     finally:
 
-        # Fecha o ambiente de simulação e garante que o CSV termine de gravar no disco
+        # Fecha o ambiente com proteção para que uma queda do CARLA não impeça a geração dos gráficos
         print("\nLimpando atores e encerrando conexão com o CARLA...")
-        env.close()
+        try:
+
+            env.close()
+
+        except Exception as erro:
+
+            print(f"Aviso ao encerrar o CARLA (seguindo para salvar gráficos): {erro}")
 
         # Gera, salva e exibe os gráficos automaticamente
         plotar_resultados(caminho_csv, caminho_grafico, caminho_sucesso, caminho_distancia, run_id)
 
 if __name__ == '__main__':
+
     main()

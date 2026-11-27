@@ -118,8 +118,8 @@ class CarlaEnv(gym.Env):
         # Controle anti-cheat (estagnação, contramão e saída de faixa)
         self.stagnation_steps = 0       # Conta passos seguidos com o carro quase parado
         self.wrong_way_steps = 0        # Conta passos seguidos desalinhado (evita encerrar por 1 tick abrindo a curva)
-        self.max_lane_dist = 2.8        # Distância máxima (em metros) da linha central da rota em trechos retos
-        self.max_lane_dist_juncao = 4.0 # Tolerância extra dentro de cruzamentos para contornar curvas de 90°
+        self.max_lane_dist = 2.0        # Limite rígido na reta (impede subir na calçada/poste antes de encerrar)
+        self.max_lane_dist_juncao = 3.5 # Tolerância extra dentro de cruzamentos para contornar curvas de 90°
 
     def _calcular_rota_e_objetivo(self, origem_loc, distancia_alvo):
 
@@ -389,13 +389,15 @@ class CarlaEnv(gym.Env):
         dy_alvo = alvo_atual.y - loc.y
         dist_alvo_atual = float(np.hypot(dx_alvo, dy_alvo))
 
-        # Dentro de junções, relaxa a tolerância lateral e angular para facilitar a curva fechada de 90°
+        # Dentro de junções, relaxa tolerâncias e penalidade de volante para facilitar a curva de 90°
         if wp.is_junction:
             limite_faixa = self.max_lane_dist_juncao
             limite_alinhamento = -0.35
+            peso_volante = 0.02
         else:
             limite_faixa = self.max_lane_dist
             limite_alinhamento = -0.1
+            peso_volante = 0.15
 
         # Alinhamento do carro com a direção correta do segmento da rota (produto escalar 2D entre -1 e 1)
         veh_norm = np.hypot(veh_fwd.x, veh_fwd.y) + 1e-6
@@ -405,7 +407,7 @@ class CarlaEnv(gym.Env):
         # Velocidade projetada na direção correta da rota (em km/h)
         v_aligned_kmh = 3.6 * ((vel.x * wp_fwd.x + vel.y * wp_fwd.y) / wp_norm)
 
-        # Saiu da rota/faixa ou subiu na calçada
+        # Saiu da rota/faixa ou aproximou-se demais do meio-fio/poste
         if dist_center > limite_faixa:
             return -30.0, True, False, dist_objetivo, "fora_da_faixa"
 
@@ -420,25 +422,34 @@ class CarlaEnv(gym.Env):
         else:
             self.wrong_way_steps = 0
 
-        # Ficou parado ou se arrastando (< 1.5 km/h) por mais de 4 segundos (80 ticks)
+        # Anti-estacionamento: pune a cada tick quase parado (-0.25) e encerra com -50 após 2.5s (50 ticks)
+        penalidade_lento = 0.0
         if v_aligned_kmh < 1.5:
             
             self.stagnation_steps += 1
+            penalidade_lento = -0.25
             
-            if self.stagnation_steps >= 80:
+            if self.stagnation_steps >= 50:
 
-                return -20.0, True, False, dist_objetivo, "estagnacao"
+                return -50.0, True, False, dist_objetivo, "estagnacao"
             
         else:
             self.stagnation_steps = 0
 
-        # Recompensa densa baseada em potencial (peso 1.5/m): faz avançar na curva pagar mais do que correr reto
+        # Fator de centralização (1.0 no eixo da faixa até 0.0 no limite)
+        centering_factor = max(0.0, 1.0 - (dist_center / limite_faixa))
+
+        # Progresso denso acoplado à centralização: avançar torto na beira da calçada quase não pontua
         if self.dist_alvo_anterior is not None:
             progresso = float(np.clip(self.dist_alvo_anterior - dist_alvo_atual, -2.0, 2.0))
         else:
             progresso = 0.0
 
-        recompensa_progresso = 1.5 * progresso
+        if progresso > 0.0:
+            recompensa_progresso = 1.0 * progresso * centering_factor
+        else:
+            recompensa_progresso = 1.0 * progresso  # Afastar-se do alvo continua punindo integralmente
+
         self.dist_alvo_anterior = dist_alvo_atual
 
         # Verifica avanço no próximo checkpoint intermediário (em ordem e sem repetição no episódio)
@@ -452,8 +463,8 @@ class CarlaEnv(gym.Env):
             novo_alvo = self._obter_alvo_atual()
             self.dist_alvo_anterior = float(np.hypot(loc.x - novo_alvo.x, loc.y - novo_alvo.y))
 
-        # Penalidade bem leve no volante para suavizar a reta sem desestimular curvas de 90°
-        steer_penalty = 0.05 * (steer ** 2)
+        # Penalidade de volante adaptativa (0.15 na reta para estabilidade; 0.02 em junções para liberar a curva)
+        steer_penalty = peso_volante * (steer ** 2)
 
         # --- DESCOMENTAR CASO ESTEJA NA DINÂMICA DIVERTIDA ---
         
@@ -464,13 +475,18 @@ class CarlaEnv(gym.Env):
 
         # ---------------------------------------------------
 
-        # Bônus auxiliar por tick reduzido (máx +0.25) para que o progresso real na rota seja o incentivo dominante
+        # Bônus auxiliar por tick equilibrado (máx +0.50) para manter a condução reta e estável até a curva
         speed_reward = float(np.clip(v_aligned_kmh / 20.0, 0.0, 1.0))
-        centering_factor = max(0.0, 1.0 - (dist_center / limite_faixa))
         alignment_pos = max(0.0, alignment)
-        bonus_conducao = 0.25 * (speed_reward * centering_factor * alignment_pos)
+        bonus_conducao = 0.5 * (speed_reward * centering_factor * alignment_pos)
 
-        reward = bonus_conducao + recompensa_progresso + bonus_checkpoint - steer_penalty
+        reward = (
+            bonus_conducao
+            + recompensa_progresso
+            + bonus_checkpoint
+            + penalidade_lento
+            - steer_penalty
+        )
 
         return float(reward), False, False, dist_objetivo, "em_andamento"
 
