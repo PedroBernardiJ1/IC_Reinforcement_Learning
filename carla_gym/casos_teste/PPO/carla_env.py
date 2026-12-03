@@ -4,6 +4,7 @@ import carla
 import numpy as np
 import random
 import queue
+from collections import deque
 
 class CarlaEnv(gym.Env):
 
@@ -17,7 +18,11 @@ class CarlaEnv(gym.Env):
             recompensa_checkpoint=15.0,
             raio_checkpoint=6.0,
             modo_visual=False,
-            desenhar_marcadores=False
+            desenhar_marcadores=False,
+            velocidade_alvo_kmh=20.0,
+            repeticao_acao=2,
+            n_frames=4,
+            escala_recompensa=0.1
         ):
 
         super().__init__()
@@ -29,12 +34,16 @@ class CarlaEnv(gym.Env):
         self.intervalo_checkpoint = intervalo_checkpoint
         self.recompensa_checkpoint = recompensa_checkpoint
         self.raio_checkpoint = raio_checkpoint
-        self.modo_visual = modo_visual                 # Controla a câmera do espectador (False no treino, True na avaliação)
-        self.desenhar_marcadores = desenhar_marcadores # Mantido False por padrão: caixas debug entram na câmera RGB e causam domain shift
-        
+        self.modo_visual = modo_visual                      # Liga a câmera do espectador (False no treino, True na avaliação)
+        self.desenhar_marcadores = desenhar_marcadores      # Deixe False: as caixas de debug aparecem na câmera RGB e atrapalham a rede (domain shift)
+        self.velocidade_alvo_kmh = velocidade_alvo_kmh      # A rede cuida só da direção; a velocidade fica com um controlador P
+        self.repeticao_acao = max(1, int(repeticao_acao))   # Quantos ticks do CARLA cada decisão da rede dura (2 ticks = decide a cada 0.1s)
+        self.n_frames = max(1, int(n_frames))               # Quantas imagens seguidas a rede enxerga (é o que dá noção de velocidade e de giro)
+        self.escala_recompensa = escala_recompensa          # Encolhe todas as recompensas para o critic não ser dominado pelos bônus grandes
+
         # Conexão com o servidor CARLA (que já deve estar rodando no terminal)
         self.client = carla.Client('localhost', 2000)
-        self.client.set_timeout(60.0) # Aumentado para aguentar o carregamento do mapa
+        self.client.set_timeout(60.0)   # Aumentado para aguentar o carregamento do mapa
         self.world = self.client.get_world()
 
         # Carrega o mapa (Town01) apenas se ainda não estiver ativo
@@ -51,25 +60,61 @@ class CarlaEnv(gym.Env):
         # self.world.unload_map_layer(carla.MapLayer.ParkedVehicles)
 
         # -------------------------------------------------------------------------------------------------------------
-        
-        # Ativação do Modo Síncrono
+
+        # Modo síncrono: o mundo só avança quando chamamos tick(), sempre em passos de 0.05s
+        self.dt_sim = 0.05
         settings = self.world.get_settings()
         settings.synchronous_mode = True
-        settings.fixed_delta_seconds = 0.05
+        settings.fixed_delta_seconds = self.dt_sim
         self.world.apply_settings(settings)
 
-        # Cache de referências do mundo (evita chamadas repetidas e travamentos por step)
+        # Tempo simulado que cada decisão da rede dura (usado para converter segundos em passos)
+        self.dt_politica = self.dt_sim * self.repeticao_acao
+
+        # --- Controle do carro ---
+
+        self.steer_max = 0.5                # Fração do curso do volante que a rede pode usar (±0.5 já fecha a curva de 90° do T)
+        self.fator_filtro_volante = 0.4     # Peso do comando novo no filtro do volante (menor = mais suave, porém mais lento)
+        self.ganho_velocidade = 0.1         # Ganho do controlador P: acelerador = ganho * (velocidade alvo - velocidade atual)
+        self.throttle_max = 0.7             # Teto do acelerador, para a arrancada não ser brusca
+
+        # --- Recompensa (valores crus: o step multiplica tudo por escala_recompensa no final) ---
+
+        self.peso_progresso = 1.0   # Por metro avançado ao longo da rota
+        self.custo_tempo = 0.8      # Por segundo. Com o progresso valendo 1.0/m, só compensa andar acima de ~3 km/h, então rastejar não paga
+        self.peso_lateral = 1.0     # Por segundo, cresce com o quadrado do afastamento do eixo da faixa
+        self.peso_volante = 0.5     # Por unidade de variação do volante entre dois passos (é o que corta o zigue-zague)
+
+        # Todas as formas de falhar custam parecido, para não existir "morte mais barata"
+        self.pen_colisao = -30.0
+        self.pen_fora_faixa = -20.0
+        self.pen_contramao = -20.0
+        self.pen_estagnacao = -20.0
+
+        # --- Controle anti-cheat (saída de faixa, contramão e estagnação) ---
+
+        self.max_lane_dist = 2.0                                        # Limite lateral na reta (impede subir na calçada/poste antes de encerrar)
+        self.max_lane_dist_juncao = 3.5                                 # Limite lateral dentro do cruzamento, com folga para contornar a curva de 90°
+        self.rampa_limite_faixa = 8.0                                   # Metros que o limite leva para ir de um valor ao outro (sem degrau na saída da curva)
+        self.limite_alinhamento = -0.35                                 # Abaixo disso o carro está praticamente de frente para a contramão
+        self.max_stagnation_steps = int(2.5 / self.dt_politica)         # 2.5s quase parado encerra o episódio
+        self.max_wrong_way_steps = max(1, int(0.5 / self.dt_politica))  # 0.5s desalinhado encerra (tolera ajuste rápido saindo da curva)
+
+        # Guarda as referências do mundo uma vez só, para não pedir ao servidor a cada step
         self.map = self.world.get_map()
         self.blueprint_library = self.world.get_blueprint_library()
         self.spawn_points = self.map.get_spawn_points()
         self.spectator = self.world.get_spectator()
 
-        # Origem, checkpoints intermediários, waypoints da rota e objetivo fixos (mesma rota determinística do Q-Learning)
+        # Origem, checkpoints, rota e objetivo fixos: o caminho é sempre o mesmo e igual ao do Q-Learning
         self.spawn_fixo = self.spawn_points[self.indice_spawn]
         self.origem_location = self.spawn_fixo.location
         self.destino_location, self.checkpoints, self.rota_waypoints = self._calcular_rota_e_objetivo(
             self.origem_location, self.distancia_objetivo
         )
+
+        # Versão fina da rota (a cada 0.5 m) usada para medir erro lateral e progresso
+        self._construir_referencia_densa()
 
         print(
             f"[PPO] Origem fixa: ({self.origem_location.x:.1f}, {self.origem_location.y:.1f}) | "
@@ -79,58 +124,73 @@ class CarlaEnv(gym.Env):
             f"Modo visual: {self.modo_visual} | Marcadores 3D: {self.desenhar_marcadores}"
         )
 
-        # Só desenha caixas/textos 3D se explicitamente solicitado (lembre de reiniciar o CARLA para limpar desenhos antigos)
+        print(
+            f"[PPO] Velocidade alvo: {self.velocidade_alvo_kmh:.0f} km/h | "
+            f"Decisão a cada {self.dt_politica:.2f}s ({self.repeticao_acao} ticks) | "
+            f"Frames empilhados: {self.n_frames} | Escala da recompensa: {self.escala_recompensa}"
+        )
+
+        # Só desenha caixas/textos 3D se pedirem (lembre de reiniciar o CARLA para limpar desenhos antigos)
         if self.desenhar_marcadores:
             self._desenhar_rota_e_objetivo()
 
         # Gera Tráfego
         self.tm = self.client.get_trafficmanager(8000)
         self.tm.set_synchronous_mode(True)
-        
+
         self.npc_list = [] # Guarda os veículos aleatórios
-        
+
         # Espaços do Gymnasium
-        # Ação Contínua [Volante (-1 a 1), Aceleração/Frenagem (-1 a 1)]
+        # Ação contínua com um único valor: o volante (-1 a 1). Acelerador e freio não são mais decisão da rede
         self.action_space = spaces.Box(
-            low = np.array([-1.0, -1.0], dtype=np.float32),
-            high = np.array([1.0, 1.0], dtype=np.float32),
+            low = np.array([-1.0], dtype=np.float32),
+            high = np.array([1.0], dtype=np.float32),
             dtype = np.float32
         )
-        
-        # Matriz 3D da Imagem (84x84 pixels, 3 canais de cor RGB)
-        self.observation_space = spaces.Box(low=0, high=255, shape=(84, 84, 3), dtype = np.uint8)
-        
+
+        # Imagem 84x84 RGB, com os últimos n_frames empilhados no eixo dos canais (3 canais por frame)
+        self.observation_space = spaces.Box(
+            low = 0, high = 255, shape = (84, 84, 3 * self.n_frames), dtype = np.uint8
+        )
+
         self.vehicle = None
         self.sensor_list = []
         self.image_queue = queue.Queue()
         self.collision_history = []
-        
-        # Limite de passos por episódio para o carro não rodar infinitamente se ficar travado
-        self.max_steps = 1000
+        self.frames = deque(maxlen=self.n_frames)
+
+        # Limite de tempo por episódio, para o carro não rodar infinitamente se ficar travado
+        self.tempo_max_episodio = 50.0 # Segundos simulados
+        self.max_steps = int(self.tempo_max_episodio / self.dt_politica)
         self.current_step = 0
 
-        # Controle de progresso nos checkpoints e métricas de deslocamento do episódio
+        # Progresso nos checkpoints e métricas de deslocamento do episódio
         self.checkpoint_atual = 0
         self.distancia_percorrida = 0.0
         self.ultima_posicao = None
-        self.dist_alvo_anterior = None
+        self.soma_velocidade = 0.0
 
-        # Controle anti-cheat (estagnação, contramão e saída de faixa)
-        self.stagnation_steps = 0       # Conta passos seguidos com o carro quase parado
-        self.wrong_way_steps = 0        # Conta passos seguidos desalinhado (evita encerrar por 1 tick abrindo a curva)
-        self.max_lane_dist = 2.0        # Limite rígido na reta (impede subir na calçada/poste antes de encerrar)
-        self.max_lane_dist_juncao = 3.5 # Tolerância extra dentro de cruzamentos para contornar curvas de 90°
+        # Posição do carro na rota (índice da referência e distância percorrida sobre ela)
+        self.idx_rota = 0
+        self.s_anterior = 0.0
+
+        # Estado do volante e contadores de passos seguidos
+        self.steer_anterior = 0.0
+        self.stagnation_steps = 0   # Passos seguidos com o carro quase parado
+        self.wrong_way_steps = 0    # Passos seguidos desalinhado (evita encerrar por 1 passo abrindo a curva)
 
     def _calcular_rota_e_objetivo(self, origem_loc, distancia_alvo):
 
-        # Segue a pista a partir da origem de forma determinística (idêntico ao Q-Learning)
+        # Anda pela pista a partir da origem sempre pelo mesmo caminho (igual ao Q-Learning)
         wp = self.map.get_waypoint(
             origem_loc, project_to_road=True, lane_type=carla.LaneType.Driving
         )
 
-        # Guarda toda a sequência de waypoints da missão para servir de referência fiel (inclusive na curva do "T")
+        # Guarda todos os waypoints da missão, inclusive a curva do "T"
         rota_waypoints = [wp]
         distancia_acumulada = 0.0
+
+        # Passo de 2 m mantido: com outro passo a rota deixaria de ser a mesma do Q-Learning
         passo = 2.0
 
         checkpoints = []
@@ -143,7 +203,7 @@ class CarlaEnv(gym.Env):
             if not proximos:
                 break
 
-            # Ordena ramificações por coordenada para garantir o mesmo destino nos dois cenários
+            # Nas bifurcações, ordena por coordenada para escolher sempre o mesmo ramo
             proximos.sort(
                 key=lambda w: (round(w.transform.location.x, 2), round(w.transform.location.y, 2))
             )
@@ -152,35 +212,102 @@ class CarlaEnv(gym.Env):
             wp = proximo_wp
             rota_waypoints.append(wp)
 
-            # Registra checkpoints intermediários ao longo da pista sem sobrepor o destino final
+            # Marca um checkpoint a cada intervalo, sem encostar no destino final
             if distancia_acumulada >= proxima_marca and distancia_acumulada < limite_ultimo_cp:
                 checkpoints.append(wp.transform.location)
                 proxima_marca += self.intervalo_checkpoint
 
         return wp.transform.location, checkpoints, rota_waypoints
 
-    def _obter_alvo_atual(self):
+    def _construir_referencia_densa(self):
 
-        # Retorna o próximo checkpoint ainda não coletado, ou o destino final após concluir todos
-        if self.checkpoint_atual < len(self.checkpoints):
-            return self.checkpoints[self.checkpoint_atual]
+        # Um waypoint a cada 2 m é grosso demais para medir erro lateral e progresso sem "degraus".
+        # Aqui a rota é interpolada a cada 0.5 m (posição e direção) e guardada em arrays do numpy.
+        espacamento = 0.5
 
-        return self.destino_location
+        posicoes = []
+        direcoes = []
+        em_juncao = []
 
-    def _obter_waypoint_rota_mais_proximo(self, loc):
+        for atual, proximo in zip(self.rota_waypoints[:-1], self.rota_waypoints[1:]):
 
-        # Usa os waypoints da própria missão para evitar que um desvio na curva puxe a faixa da contramão
-        return min(
-            self.rota_waypoints,
-            key=lambda w: np.hypot(loc.x - w.transform.location.x, loc.y - w.transform.location.y)
-        )
+            p0 = atual.transform.location
+            p1 = proximo.transform.location
+            f0 = atual.transform.get_forward_vector()
+            f1 = proximo.transform.get_forward_vector()
+
+            n_pontos = max(1, int(round(p0.distance(p1) / espacamento)))
+
+            for k in range(n_pontos):
+
+                t = k / n_pontos
+                posicoes.append((p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y)))
+                direcoes.append((f0.x + t * (f1.x - f0.x), f0.y + t * (f1.y - f0.y)))
+                em_juncao.append(bool(atual.is_junction or proximo.is_junction))
+
+        # O último waypoint fecha a lista
+        ultimo = self.rota_waypoints[-1]
+        loc_ultimo = ultimo.transform.location
+        fwd_ultimo = ultimo.transform.get_forward_vector()
+        posicoes.append((loc_ultimo.x, loc_ultimo.y))
+        direcoes.append((fwd_ultimo.x, fwd_ultimo.y))
+        em_juncao.append(bool(ultimo.is_junction))
+
+        self.ref_pos = np.array(posicoes, dtype=np.float64)
+
+        # Direção da pista em cada ponto, normalizada no plano 2D
+        self.ref_dir = np.array(direcoes, dtype=np.float64)
+        self.ref_dir /= np.linalg.norm(self.ref_dir, axis=1, keepdims=True) + 1e-6
+
+        # Distância acumulada (em metros) ao longo da rota: é a "régua" do progresso
+        trechos = np.linalg.norm(np.diff(self.ref_pos, axis=0), axis=1)
+        self.ref_s = np.concatenate([[0.0], np.cumsum(trechos)])
+
+        # Limite lateral de cada ponto: apertado na reta, folgado no cruzamento e com uma rampa entre os dois.
+        # Antes o limite caía de 3.5 m para 2.0 m de um waypoint para o outro, e quem saía largo da curva
+        # era encerrado no mesmo instante. Com a rampa o carro tem alguns metros para voltar ao centro.
+        em_juncao = np.array(em_juncao, dtype=bool)
+        fator_juncao = np.zeros(len(self.ref_s))
+
+        if em_juncao.any():
+
+            s_juncao = self.ref_s[em_juncao]
+            dist_juncao = np.min(np.abs(self.ref_s[:, None] - s_juncao[None, :]), axis=1)
+            fator_juncao = np.clip(1.0 - dist_juncao / self.rampa_limite_faixa, 0.0, 1.0)
+
+        self.ref_limite = self.max_lane_dist + (self.max_lane_dist_juncao - self.max_lane_dist) * fator_juncao
+
+    def _localizar_na_rota(self, loc):
+
+        # Procura o ponto da rota mais próximo só numa janela em volta do último índice.
+        # Assim a busca nunca "pula" para outro trecho da rota que passe perto (como no cruzamento).
+        ini = max(0, self.idx_rota - 20)
+        fim = min(len(self.ref_pos), self.idx_rota + 80)
+
+        dx = self.ref_pos[ini:fim, 0] - loc.x
+        dy = self.ref_pos[ini:fim, 1] - loc.y
+        idx = ini + int(np.argmin(dx * dx + dy * dy))
+        self.idx_rota = idx
+
+        # Vetor do ponto da rota até o carro, separado em lateral (para o lado) e longitudinal (ao longo da pista)
+        tx, ty = self.ref_dir[idx]
+        ex = loc.x - self.ref_pos[idx, 0]
+        ey = loc.y - self.ref_pos[idx, 1]
+
+        lateral = float(abs(tx * ey - ty * ex))
+        longitudinal = float(tx * ex + ty * ey)
+
+        # Distância percorrida sobre a rota, contínua (soma a sobra entre dois pontos da referência)
+        s = float(self.ref_s[idx] + longitudinal)
+
+        return idx, lateral, s
 
     def _desenhar_rota_e_objetivo(self):
 
-        # life_time curto (60s) para evitar que marcações antigas fiquem presas no servidor entre testes
+        # life_time curto (60s) para as marcações antigas não ficarem presas no servidor entre testes
         tempo_vida = 60.0
 
-        # Desenha os checkpoints intermediários em amarelo no asfalto
+        # Checkpoints intermediários em amarelo no asfalto
         for idx, cp_loc in enumerate(self.checkpoints, start=1):
 
             box_cp = carla.BoundingBox(
@@ -197,7 +324,7 @@ class CarlaEnv(gym.Env):
                 color=carla.Color(255, 220, 0), life_time=tempo_vida
             )
 
-        # Desenha o destino final destacado em verde
+        # Destino final em verde
         loc = self.destino_location
         box_dest = carla.BoundingBox(
             carla.Location(x=loc.x, y=loc.y, z=loc.z + 1.5),
@@ -221,21 +348,25 @@ class CarlaEnv(gym.Env):
         self.wrong_way_steps = 0
         self.checkpoint_atual = 0
         self.distancia_percorrida = 0.0
+        self.soma_velocidade = 0.0
+        self.steer_anterior = 0.0
+        self.idx_rota = 0
         self._limpar_atores()
         self.collision_history.clear()
-        
+
         # Spawn do veículo (Tesla Model 3 como base)
         vehicle_bp = self.blueprint_library.filter('model3')[0]
 
-        # --- ESCOLHA UMA DAS DUAS OPÇÕES A SEGUIR ---
+        # -------------------------------------- ESCOLHA UMA DAS DUAS OPÇÕES A SEGUIR --------------------------------------
 
-        # Spawn Fixo - Sempre no mesmo ponto (padronizado com o Q-Learning)
+        # 1 - Spawn Fixo - Sempre no mesmo ponto (padronizado com o Q-Learning)
         spawn_point = self.spawn_fixo
 
-        # Spawn Aleatório - Usar depois que aprender a andar reto (evita overfitting)
+        # 2 - Spawn Aleatório - Usar depois que aprender a andar reto (evita overfitting).
+        # Atenção: a rota de referência é calculada a partir do spawn fixo, então aqui também seria preciso recalculá-la
         # spawn_point = random.choice(self.spawn_points)
 
-        # ------------------------------------------------------------
+        # -----------------------------------------------------------------------------------------------------------------
 
         self.vehicle = self.world.spawn_actor(vehicle_bp, spawn_point)
 
@@ -248,61 +379,73 @@ class CarlaEnv(gym.Env):
         self._configurar_camera()
         self._configurar_sensor_colisao()
 
-        # Posiciona a câmera já no primeiro frame quando estiver em modo visual
+        # Já posiciona a câmera do espectador no primeiro frame
         if self.modo_visual:
             self._atualizar_espectador()
-        
-        # Inicialização do mundo (2 ticks para a suspensão assentar antes do 1º frame válido)
+
+        # Dois ticks para a suspensão assentar; o frame do primeiro é descartado
         self.world.tick()
         _ = self._obter_imagem()
         self.world.tick()
-        observation = self._obter_imagem()
+        frame = self._obter_imagem()
 
-        # Registra posição inicial e distância até o 1º alvo após a suspensão assentar
+        # Sem histórico no começo: o primeiro frame preenche todas as posições da pilha
+        self.frames.clear()
+        for _ in range(self.n_frames):
+            self.frames.append(frame)
+
+        observation = np.concatenate(self.frames, axis=-1)
+
+        # Posição inicial do carro e o ponto de partida do progresso na rota
         loc_inicial = self.vehicle.get_transform().location
-        alvo_inicial = self._obter_alvo_atual()
         self.ultima_posicao = loc_inicial
-        self.dist_alvo_anterior = float(
-            np.hypot(loc_inicial.x - alvo_inicial.x, loc_inicial.y - alvo_inicial.y)
-        )
-        
-        # Retorna (observação, dicionário_de_info) padrão do Gymnasium
+        _, _, self.s_anterior = self._localizar_na_rota(loc_inicial)
+
+        # Gymnasium espera (observação, dicionário de info)
         return observation, {}
 
     def step(self, action):
 
         self.current_step += 1
-        
-        # Tradução da saída da rede neural para a física do carro
-        steer = float(np.clip(action[0], -1.0, 1.0))
 
-        # --- ESCOLHA UMA DAS DUAS OPÇÕES A SEGUIR ---
+        # Direção: a rede manda um valor em [-1, 1], mas só usamos metade do curso do volante.
+        # Depois um filtro mistura com o volante do passo anterior, o que tira o tremor da exploração aleatória.
+        steer_cmd = self.steer_max * float(np.clip(action[0], -1.0, 1.0))
+        steer = (1.0 - self.fator_filtro_volante) * self.steer_anterior + self.fator_filtro_volante * steer_cmd
+        variacao_volante = abs(steer - self.steer_anterior)
+        self.steer_anterior = steer
 
-        # 1 - Dinâmica Original - Permite acelerar e frear
-        throttle = float(max(0.0, action[1]))
-        brake = float(abs(min(0.0, action[1])))
+        # Velocidade: controlador P simples em torno da velocidade alvo.
+        # Sem freio, porque a Town01 é plana e soltar o acelerador já basta.
+        v_kmh = 3.6 * self.vehicle.get_velocity().length()
+        throttle = float(np.clip(
+            self.ganho_velocidade * (self.velocidade_alvo_kmh - v_kmh), 0.0, self.throttle_max
+        ))
 
-        # 2 - Dinâmica Divertida - Permite apenas aceleração e garante um mínimo de 20%
-        # throttle = float(np.clip((action[1] + 1.0) / 2.0, 0.2, 1.0))
-        # brake = 0.0 # Desativa o freio nas primeiras horas de treino
-
-        # ---------------------------------------------------
-        
-        control = carla.VehicleControl(throttle=throttle, steer=steer, brake=brake)
+        control = carla.VehicleControl(throttle=throttle, steer=steer, brake=0.0)
         self.vehicle.apply_control(control)
-        
-        # Atualiza a câmera do servidor apenas no modo visual (economiza CPU durante o treino)
-        if self.modo_visual:
-            self._atualizar_espectador()
-        
-        # Avança o tempo síncrono
-        self.world.tick()
-        
-        # Coleta os dados do novo estado
-        observation = self._obter_imagem()
-        reward, terminated, sucesso, dist_objetivo, motivo_termino = self._calcular_recompensa(steer)
-        
-        # Condição de limite de tempo do episódio (só trunca se não terminou antes)
+
+        # O mesmo comando vale por repeticao_acao ticks. Um frame chega por tick, então a fila é esvaziada a cada um
+        for _ in range(self.repeticao_acao):
+
+            self.world.tick()
+            imagem = self.image_queue.get()
+
+            # A câmera do servidor só acompanha o carro no modo visual (economiza CPU durante o treino)
+            if self.modo_visual:
+                self._atualizar_espectador()
+
+            # Se bateu no meio da repetição, não adianta simular o resto
+            if len(self.collision_history) > 0:
+                break
+
+        # Só o frame do último tick vai para a rede (empilhado com os anteriores)
+        observation = self._empilhar_frame(self._converter_imagem(imagem))
+
+        reward, terminated, sucesso, dist_objetivo, motivo_termino = self._calcular_recompensa(variacao_volante)
+        reward = float(reward * self.escala_recompensa)
+
+        # Limite de tempo do episódio (só trunca se não terminou antes)
         truncated = (self.current_step >= self.max_steps) and (not terminated)
         if truncated:
             motivo_termino = "tempo_esgotado"
@@ -313,9 +456,10 @@ class CarlaEnv(gym.Env):
             "dist_objetivo": float(dist_objetivo),
             "checkpoints_alcancados": int(self.checkpoint_atual),
             "distancia_percorrida": float(self.distancia_percorrida),
+            "velocidade_media_kmh": float(self.soma_velocidade / max(1, self.current_step)),
             "motivo_termino": motivo_termino
         }
-        
+
         return observation, reward, terminated, truncated, info
 
     def _configurar_camera(self):
@@ -323,8 +467,14 @@ class CarlaEnv(gym.Env):
         camera_bp = self.blueprint_library.find('sensor.camera.rgb')
         camera_bp.set_attribute('image_size_x', '84')
         camera_bp.set_attribute('image_size_y', '84')
-        camera_transform = carla.Transform(carla.Location(x=1.5, z=2.4))
-        
+
+        # Inclinada um pouco para baixo: o asfalto perto do carro (faixa, meio-fio) ocupa mais pixels
+        # dos 84x84 e é isso que a rede precisa ver para se manter centralizada
+        camera_transform = carla.Transform(
+            carla.Location(x=1.5, z=2.4),
+            carla.Rotation(pitch=-15.0)
+        )
+
         camera = self.world.spawn_actor(camera_bp, camera_transform, attach_to=self.vehicle)
         camera.listen(lambda image: self.image_queue.put(image))
         self.sensor_list.append(camera)
@@ -336,24 +486,38 @@ class CarlaEnv(gym.Env):
         col_sensor.listen(lambda event: self.collision_history.append(event))
         self.sensor_list.append(col_sensor)
 
-    def _obter_imagem(self):
+    def _converter_imagem(self, image):
 
-        image = self.image_queue.get()
         array = np.frombuffer(image.raw_data, dtype=np.dtype("uint8"))
         array = np.reshape(array, (image.height, image.width, 4))
-        array = array[:, :, :3].copy() # Remove o canal Alpha para deixar apenas RGB
+
+        # O CARLA entrega BGRA. Sem o alfa sobra BGR, o que não faz diferença para a CNN desde que a ordem seja sempre a mesma
+        array = array[:, :, :3].copy()
 
         return array
 
-    def _calcular_recompensa(self, steer):
+    def _obter_imagem(self):
 
-        # Coleta posição, orientação e velocidade atuais do veículo
+        return self._converter_imagem(self.image_queue.get())
+
+    def _empilhar_frame(self, frame):
+
+        # O frame mais antigo sai sozinho (deque com maxlen) e as imagens são coladas no eixo dos canais
+        self.frames.append(frame)
+
+        return np.concatenate(self.frames, axis=-1)
+
+    def _calcular_recompensa(self, variacao_volante):
+
+        # Posição, orientação e velocidade do carro neste instante
         transform = self.vehicle.get_transform()
         loc = transform.location
         veh_fwd = transform.get_forward_vector()
         vel = self.vehicle.get_velocity()
+        v_kmh = 3.6 * vel.length()
+        self.soma_velocidade += v_kmh
 
-        # Acumula distância real percorrida no plano 2D antes de qualquer condição de parada
+        # Distância real percorrida no plano 2D (soma antes de qualquer condição de parada)
         if self.ultima_posicao is not None:
             deslocamento = float(
                 np.hypot(loc.x - self.ultima_posicao.x, loc.y - self.ultima_posicao.y)
@@ -367,125 +531,85 @@ class CarlaEnv(gym.Env):
             np.hypot(loc.x - self.destino_location.x, loc.y - self.destino_location.y)
         )
 
-        # Colisão: encerra imediatamente com punição severa
+        # Colisão: encerra na hora com punição severa
         if len(self.collision_history) > 0:
-            return -50.0, True, False, dist_objetivo, "colisao"
+            return self.pen_colisao, True, False, dist_objetivo, "colisao"
 
-        # Chegou ao ponto objetivo: encerra com recompensa muito alta e marca sucesso
+        # Chegou ao objetivo: encerra com a recompensa máxima e marca sucesso
         if dist_objetivo <= self.raio_objetivo:
             return float(self.recompensa_objetivo), True, True, dist_objetivo, "sucesso"
 
-        # Busca o waypoint mais próximo pertencente à rota da missão (evita troca brusca para a contramão no CP 4)
-        wp = self._obter_waypoint_rota_mais_proximo(loc)
-        wp_loc = wp.transform.location
-        wp_fwd = wp.transform.get_forward_vector()
+        # Onde o carro está na rota: erro lateral, distância percorrida sobre ela e limite de faixa daquele trecho
+        idx, dist_center, s_atual = self._localizar_na_rota(loc)
+        limite_faixa = float(self.ref_limite[idx])
 
-        # Distância lateral 2D até o eixo central da rota planejada
-        dist_center = float(np.hypot(loc.x - wp_loc.x, loc.y - wp_loc.y))
-
-        # Alvo imediato (próximo checkpoint ou destino final) usado para recompensa densa de progresso
-        alvo_atual = self._obter_alvo_atual()
-        dx_alvo = alvo_atual.x - loc.x
-        dy_alvo = alvo_atual.y - loc.y
-        dist_alvo_atual = float(np.hypot(dx_alvo, dy_alvo))
-
-        # Dentro de junções, relaxa tolerâncias e penalidade de volante para facilitar a curva de 90°
-        if wp.is_junction:
-            limite_faixa = self.max_lane_dist_juncao
-            limite_alinhamento = -0.35
-            peso_volante = 0.02
-        else:
-            limite_faixa = self.max_lane_dist
-            limite_alinhamento = -0.1
-            peso_volante = 0.15
-
-        # Alinhamento do carro com a direção correta do segmento da rota (produto escalar 2D entre -1 e 1)
+        # Alinhamento entre o carro e a direção da pista (produto escalar 2D entre -1 e 1)
+        tx, ty = self.ref_dir[idx]
         veh_norm = np.hypot(veh_fwd.x, veh_fwd.y) + 1e-6
-        wp_norm = np.hypot(wp_fwd.x, wp_fwd.y) + 1e-6
-        alignment = (veh_fwd.x * wp_fwd.x + veh_fwd.y * wp_fwd.y) / (veh_norm * wp_norm)
+        alignment = float((veh_fwd.x * tx + veh_fwd.y * ty) / veh_norm)
 
-        # Velocidade projetada na direção correta da rota (em km/h)
-        v_aligned_kmh = 3.6 * ((vel.x * wp_fwd.x + vel.y * wp_fwd.y) / wp_norm)
-
-        # Saiu da rota/faixa ou aproximou-se demais do meio-fio/poste
+        # Saiu da faixa ou chegou perto demais do meio-fio/poste
         if dist_center > limite_faixa:
-            return -30.0, True, False, dist_objetivo, "fora_da_faixa"
+            return self.pen_fora_faixa, True, False, dist_objetivo, "fora_da_faixa"
 
-        # Exige 10 ticks seguidos (0.5s) desalinhado para encerrar por contramão (tolera ajustes rápidos saindo da curva)
-        if alignment < limite_alinhamento:
+        # Contramão só conta se durar alguns passos seguidos (tolera ajuste rápido saindo da curva)
+        if alignment < self.limite_alinhamento:
 
             self.wrong_way_steps += 1
 
-            if self.wrong_way_steps >= 10:
-                return -30.0, True, False, dist_objetivo, "contramao"
+            if self.wrong_way_steps >= self.max_wrong_way_steps:
+                return self.pen_contramao, True, False, dist_objetivo, "contramao"
 
         else:
             self.wrong_way_steps = 0
 
-        # Anti-estacionamento: pune a cada tick quase parado (-0.25) e encerra com -50 após 2.5s (50 ticks)
-        penalidade_lento = 0.0
-        if v_aligned_kmh < 1.5:
-            
-            self.stagnation_steps += 1
-            penalidade_lento = -0.25
-            
-            if self.stagnation_steps >= 50:
+        # Estagnação usa a velocidade real do carro (a projetada na pista zera em curva fechada, mesmo com ele andando)
+        if v_kmh < 1.5:
 
-                return -50.0, True, False, dist_objetivo, "estagnacao"
-            
+            self.stagnation_steps += 1
+
+            if self.stagnation_steps >= self.max_stagnation_steps:
+                return self.pen_estagnacao, True, False, dist_objetivo, "estagnacao"
+
         else:
             self.stagnation_steps = 0
 
-        # Fator de centralização (1.0 no eixo da faixa até 0.0 no limite)
+        # Fator de centralização (1.0 no eixo da faixa até 0.0 no limite daquele trecho)
         centering_factor = max(0.0, 1.0 - (dist_center / limite_faixa))
 
-        # Progresso denso acoplado à centralização: avançar torto na beira da calçada quase não pontua
-        if self.dist_alvo_anterior is not None:
-            progresso = float(np.clip(self.dist_alvo_anterior - dist_alvo_atual, -2.0, 2.0))
-        else:
-            progresso = 0.0
+        # Progresso em metros ao longo da própria rota. Medido assim, cortar a curva não rende nada,
+        # coisa que a distância em linha reta até o checkpoint acabava premiando
+        progresso = float(np.clip(s_atual - self.s_anterior, -2.0, 2.0))
+        self.s_anterior = s_atual
 
         if progresso > 0.0:
-            recompensa_progresso = 1.0 * progresso * centering_factor
+            recompensa_progresso = self.peso_progresso * progresso * centering_factor # Avançar torto, perto da calçada, quase não pontua
         else:
-            recompensa_progresso = 1.0 * progresso  # Afastar-se do alvo continua punindo integralmente
+            recompensa_progresso = self.peso_progresso * progresso # Recuar continua punindo por inteiro
 
-        self.dist_alvo_anterior = dist_alvo_atual
-
-        # Verifica avanço no próximo checkpoint intermediário (em ordem e sem repetição no episódio)
+        # Checkpoint intermediário: precisa ser pego em ordem e só vale uma vez por episódio
         bonus_checkpoint = 0.0
-        if self.checkpoint_atual < len(self.checkpoints) and dist_alvo_atual <= self.raio_checkpoint:
+        if self.checkpoint_atual < len(self.checkpoints):
 
-            self.checkpoint_atual += 1
-            bonus_checkpoint = float(self.recompensa_checkpoint)
+            cp = self.checkpoints[self.checkpoint_atual]
+            if np.hypot(loc.x - cp.x, loc.y - cp.y) <= self.raio_checkpoint:
 
-            # Recalcula a distância de referência para o novo alvo (evita salto artificial no passo seguinte)
-            novo_alvo = self._obter_alvo_atual()
-            self.dist_alvo_anterior = float(np.hypot(loc.x - novo_alvo.x, loc.y - novo_alvo.y))
+                self.checkpoint_atual += 1
+                bonus_checkpoint = float(self.recompensa_checkpoint)
 
-        # Penalidade de volante adaptativa (0.15 na reta para estabilidade; 0.02 em junções para liberar a curva)
-        steer_penalty = peso_volante * (steer ** 2)
+        # Termos de custo, todos proporcionais ao tempo do passo para não mudarem se a repetição de ação mudar
+        custo_tempo = self.custo_tempo * self.dt_politica
+        penalidade_lateral = self.peso_lateral * self.dt_politica * (dist_center / limite_faixa) ** 2
 
-        # --- DESCOMENTAR CASO ESTEJA NA DINÂMICA DIVERTIDA ---
-        
-        # Penalidade se estiver muito devagar
-        
-        # if v_aligned_kmh < 3.0:
-        #     return float(-0.5 - steer_penalty + recompensa_progresso + bonus_checkpoint), False, False, dist_objetivo, "em_andamento"
-
-        # ---------------------------------------------------
-
-        # Bônus auxiliar por tick equilibrado (máx +0.50) para manter a condução reta e estável até a curva
-        speed_reward = float(np.clip(v_aligned_kmh / 20.0, 0.0, 1.0))
-        alignment_pos = max(0.0, alignment)
-        bonus_conducao = 0.5 * (speed_reward * centering_factor * alignment_pos)
+        # Pune a mudança de volante, não o volante em si: assim fazer curva sai de graça, mas balançar o volante custa
+        penalidade_volante = self.peso_volante * variacao_volante
 
         reward = (
-            bonus_conducao
-            + recompensa_progresso
+            recompensa_progresso
             + bonus_checkpoint
-            + penalidade_lento
-            - steer_penalty
+            - custo_tempo
+            - penalidade_lateral
+            - penalidade_volante
         )
 
         return float(reward), False, False, dist_objetivo, "em_andamento"
@@ -493,31 +617,31 @@ class CarlaEnv(gym.Env):
     def _atualizar_espectador(self):
 
         transform = self.vehicle.get_transform()
-        
-        # Calcula uma posição 5 metros atrás e 2.5 metros acima do teto do carro
+
+        # Posição 5 metros atrás e 2.5 metros acima do teto do carro
         nova_posicao = transform.location + carla.Location(z=2.5) - transform.get_forward_vector() * 5.0
-        
+
         # Coloca a câmera do servidor para acompanhar o carro
         self.spectator.set_transform(carla.Transform(nova_posicao, transform.rotation))
 
     def _gerar_trafego(self, quantidade_veiculos=15):
-        
-        # Filtra pontos longe da origem e do destino fixos para não bloquear a largada nem a chegada
+
+        # Fica longe da origem e do destino fixos para não bloquear a largada nem a chegada
         pontos_spawn = [
             sp for sp in self.spawn_points
             if sp.location.distance(self.origem_location) > 10.0
             and sp.location.distance(self.destino_location) > 10.0
         ]
         random.shuffle(pontos_spawn)
-        
-        # Filtra todos os modelos de carros, caminhões e motos disponíveis
+
+        # Todos os modelos de carros, caminhões e motos disponíveis
         blueprints_veiculos = self.blueprint_library.filter('vehicle.*')
-        
+
         # Tenta criar a quantidade desejada de carros espalhados pelo mapa
         for i in range(min(quantidade_veiculos, len(pontos_spawn))):
 
             bp = random.choice(blueprints_veiculos)
-            
+
             # try_spawn_actor não quebra o código se o ponto estiver ocupado
             npc = self.world.try_spawn_actor(bp, pontos_spawn[i])
 
@@ -529,7 +653,7 @@ class CarlaEnv(gym.Env):
 
     def _limpar_atores(self):
 
-        # Limpa os sensores com segurança (para o stream antes de destruir)
+        # Para o stream dos sensores antes de destruí-los
         for sensor in self.sensor_list:
 
             if sensor.is_alive:
@@ -537,22 +661,22 @@ class CarlaEnv(gym.Env):
                 sensor.stop()
                 sensor.destroy()
 
-        # Limpa os outros veículos
+        # Remove os outros veículos
         for npc in self.npc_list:
 
             if npc.is_alive:
                 npc.destroy()
-        
-        # Reseta a lista de "controle" de veículos
+
         self.npc_list.clear()
 
-        # Limpa o carro
+        # Remove o carro
         if self.vehicle and self.vehicle.is_alive:
             self.vehicle.destroy()
 
         self.vehicle = None
         self.sensor_list.clear()
-        
+
+        # Esvazia a fila de imagens que sobrou do episódio anterior
         while not self.image_queue.empty():
             self.image_queue.get()
 
@@ -564,4 +688,3 @@ class CarlaEnv(gym.Env):
         settings.synchronous_mode = False
         self.world.apply_settings(settings)
         self.tm.set_synchronous_mode(False)
-        

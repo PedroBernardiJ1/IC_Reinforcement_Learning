@@ -8,7 +8,7 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import CheckpointCallback
 from carla_env import CarlaEnv  # Importa a classe criada na mesma pasta
 
-# Resolve automaticamente a raiz do repositório (carla_gym), independente de onde o script for executado
+# Acha a raiz do repositório (carla_gym) sozinho, não importa de onde o script seja executado
 RAIZ_PROJETO = Path(__file__).resolve().parents[2]
 DIR_LOGS = RAIZ_PROJETO / "logs" / "ppo"
 DIR_CHECKPOINTS = RAIZ_PROJETO / "checkpoints" / "ppo"
@@ -22,9 +22,15 @@ RECOMPENSA_OBJETIVO = 500.0
 INTERVALO_CHECKPOINT = 15.0
 RECOMPENSA_CHECKPOINT = 15.0
 
+# Parâmetros de controle e observação (só do PPO, manter idênticos na avaliação: o modelo treinado depende deles)
+VELOCIDADE_ALVO_KMH = 20.0  # Velocidade que o controlador do ambiente tenta manter (a rede cuida só do volante)
+REPETICAO_ACAO = 2          # Ticks do CARLA que cada decisão da rede dura (2 ticks = 0.1s)
+N_FRAMES = 4                # Quantas imagens seguidas a rede enxerga (muda o tamanho da entrada da CNN)
+ESCALA_RECOMPENSA = 0.1     # O ambiente multiplica toda recompensa por isso, para o critic não ser dominado pelos bônus grandes
+
 def obter_proximo_id():
 
-    # Encontra o primeiro número livre entre logs e checkpoints para nunca sobrescrever treinos antigos
+    # Procura o primeiro número livre entre logs e checkpoints, assim nenhum treino antigo é sobrescrito
     contador = 1
     while True:
         existe_csv = (DIR_LOGS / f"ppo_{contador}.monitor.csv").exists()
@@ -37,13 +43,36 @@ def obter_proximo_id():
             return contador
         contador += 1
 
+def resumir_terminos(df, janela):
+
+    # Mostra por que os episódios estão acabando. É o jeito mais rápido de ver o que o agente anda aprendendo:
+    # se "colisao" ou "fora_da_faixa" caem e "sucesso" ou "tempo_esgotado" sobem, o treino está indo bem
+    if "motivo_termino" not in df.columns:
+        return
+
+    todos = df["motivo_termino"].value_counts(normalize=True) * 100.0
+    recentes = df["motivo_termino"].tail(janela).value_counts(normalize=True) * 100.0
+
+    print(f"\nMotivos de término dos episódios (todos | últimos {len(df.tail(janela))}):")
+
+    for motivo in todos.index:
+        print(f"  {motivo:<15} {todos[motivo]:5.1f}% | {recentes.get(motivo, 0.0):5.1f}%")
+
+    if "velocidade_media_kmh" in df.columns:
+
+        velocidades = pd.to_numeric(df["velocidade_media_kmh"], errors="coerce")
+        print(
+            f"Velocidade média por episódio: {velocidades.mean():.1f} km/h "
+            f"(últimos {len(df.tail(janela))}: {velocidades.tail(janela).mean():.1f} km/h)"
+        )
+
 def plotar_resultados(caminho_csv, caminho_imagem, caminho_sucesso, caminho_distancia, run_id):
 
     if not os.path.exists(caminho_csv):
         print("Arquivo de log não encontrado para gerar o gráfico.")
         return
 
-    # A primeira linha do Monitor é metadado JSON, por isso o skiprows=1
+    # A primeira linha do Monitor é metadado em JSON, por isso o skiprows=1
     df = pd.read_csv(caminho_csv, skiprows=1)
 
     if df.empty:
@@ -55,7 +84,7 @@ def plotar_resultados(caminho_csv, caminho_imagem, caminho_sucesso, caminho_dist
     df["recompensa_suave"] = df["r"].rolling(window=janela, min_periods=1).mean()
     df["passos_suave"] = df["l"].rolling(window=janela, min_periods=1).mean()
 
-    # Extrai distância percorrida (em metros) registrada pelo Monitor
+    # Distância percorrida (em metros) que o Monitor registrou
     if "distancia_percorrida" in df.columns:
         distancias = pd.to_numeric(df["distancia_percorrida"], errors="coerce").fillna(0.0)
     else:
@@ -63,7 +92,7 @@ def plotar_resultados(caminho_csv, caminho_imagem, caminho_sucesso, caminho_dist
 
     df["distancia_suave"] = distancias.rolling(window=janela, min_periods=1).mean()
 
-    # Extrai taxa de sucesso (em %) registrada pelo Monitor
+    # Taxa de sucesso (em %) que o Monitor registrou
     if "is_success" in df.columns:
         sucessos = (
             df["is_success"].astype(str).str.lower().isin(["true", "1", "1.0"]).astype(float) * 100.0
@@ -74,13 +103,16 @@ def plotar_resultados(caminho_csv, caminho_imagem, caminho_sucesso, caminho_dist
     df["sucesso_suave"] = sucessos.rolling(window=janela, min_periods=1).mean()
     df["sucesso_acumulado"] = sucessos.expanding().mean()
 
+    # Antes dos gráficos, um resumo em texto de como os episódios terminaram
+    resumir_terminos(df, janela)
+
     # Painel completo (Recompensa, Passos, Distância Percorrida e Taxa de Sucesso)
     fig, (ax1, ax2, ax3, ax4) = plt.subplots(4, 1, figsize=(10, 14), sharex=True)
 
     # Gráfico 1: Recompensa acumulada por episódio
     ax1.plot(df["r"], alpha=0.3, label="Recompensa por episódio")
     ax1.plot(df["recompensa_suave"], linewidth=2, label=f"Média móvel ({janela} ep.)")
-    ax1.set_ylabel("Recompensa acumulada")
+    ax1.set_ylabel("Recompensa acumulada (escalada)")
     ax1.set_title(f"Evolução do Agente PPO no CARLA (Town01) - Execução {run_id}")
     ax1.legend()
     ax1.grid(True)
@@ -88,7 +120,7 @@ def plotar_resultados(caminho_csv, caminho_imagem, caminho_sucesso, caminho_dist
     # Gráfico 2: Passos sobrevividos por episódio
     ax2.plot(df["l"], alpha=0.3, color="orange", label="Passos por episódio")
     ax2.plot(df["passos_suave"], linewidth=2, color="red", label=f"Média móvel ({janela} ep.)")
-    ax2.set_ylabel("Passos (duração)")
+    ax2.set_ylabel("Passos (decisões da rede)")
     ax2.legend()
     ax2.grid(True)
 
@@ -174,7 +206,7 @@ def main():
     os.makedirs(DIR_LOGS, exist_ok=True)
     os.makedirs(DIR_CHECKPOINTS, exist_ok=True)
 
-    # Define o número único desta execução para sincronizar CSV, gráficos e checkpoints
+    # Define o número único desta execução para CSV, gráficos e checkpoints andarem juntos
     run_id = obter_proximo_id()
     caminho_csv = str(DIR_LOGS / f"ppo_{run_id}.monitor.csv")
     caminho_grafico = str(DIR_LOGS / f"grafico_ppo_{run_id}.png")
@@ -183,29 +215,36 @@ def main():
 
     print(f"Iniciando ambiente CARLA (PPO - Execução {run_id})...")
 
-    # modo_visual=False mantém a câmera do espectador e as caixas amarelas desligadas durante o treino
+    # modo_visual=False deixa a câmera do espectador e as caixas amarelas desligadas durante o treino
     env = CarlaEnv(
         indice_spawn=INDICE_SPAWN,
         distancia_objetivo=DISTANCIA_OBJETIVO,
         recompensa_objetivo=RECOMPENSA_OBJETIVO,
         intervalo_checkpoint=INTERVALO_CHECKPOINT,
         recompensa_checkpoint=RECOMPENSA_CHECKPOINT,
-        modo_visual=False
+        modo_visual=False,
+        velocidade_alvo_kmh=VELOCIDADE_ALVO_KMH,
+        repeticao_acao=REPETICAO_ACAO,
+        n_frames=N_FRAMES,
+        escala_recompensa=ESCALA_RECOMPENSA
     )
     modelo = None
 
     try:
 
-        # Checagem de sanidade (evita que bugs dimensionais quebrem o código no meio de um treino longo)
+        # Checagem de sanidade (melhor descobrir um erro de dimensão agora do que no meio de um treino longo)
         print("Validando compatibilidade do ambiente com o Gymnasium...")
         check_env(env)
         print("Validação concluída! Ambiente estruturado corretamente.")
 
-        # Envolve no Monitor DEPOIS do check_env para não registrar os passos de teste no CSV
+        # O Monitor entra DEPOIS do check_env, senão os passos de teste iriam parar no CSV
         env = Monitor(
             env,
             filename=caminho_csv,
-            info_keywords=("is_success", "checkpoints_alcancados", "distancia_percorrida")
+            info_keywords=(
+                "is_success", "checkpoints_alcancados", "distancia_percorrida",
+                "motivo_termino", "velocidade_media_kmh"
+            )
         )
 
         # Criação do modelo PPO com política convolucional para imagens
@@ -215,21 +254,22 @@ def main():
             policy = "CnnPolicy",
             env = env,
             verbose = 1,
-            learning_rate = 0.0002,  # Atualizações suaves na CNN
-            n_steps = 2048,          # Passos por episódio (1024 deixou o aprendizado muito instável)
-            batch_size = 64,
-            ent_coef = 0.005         # Exploração moderada para não bagunçar a direção
+            learning_rate = 0.0002,                     # Atualizações suaves na CNN
+            n_steps = 2048,                             # Passos coletados entre um update e outro (não é por episódio). Com 1024 o aprendizado ficou muito instável
+            batch_size = 256,                           # Com 64 o gradiente da CNN ficava muito ruidoso
+            ent_coef = 0.0,                             # Em ação contínua a entropia só faz o desvio-padrão crescer, e o volante já tinha ruído demais
+            policy_kwargs = dict(log_std_init = -1.0)   # Começa explorando com desvio de ~0.37 em vez de 1.0, bem menos volante aleatório
         )
 
-        # Salva uma cópia de segurança automaticamente a cada 5.000 passos
+        # Salva uma cópia de segurança automaticamente a cada 25.000 passos
         checkpoint_callback = CheckpointCallback(
-            save_freq = 10000,
+            save_freq = 25000,
             save_path = str(DIR_CHECKPOINTS),
             name_prefix = f"modelo_ppo_{run_id}"
         )
 
         # Inicia o loop de aprendizado (reduzir para 50000 se quiser apenas um teste rápido)
-        total_steps = 100000
+        total_steps = 500000
         print(f"\nIniciando treinamento por {total_steps} passos. Pressione Ctrl+C para abortar")
         modelo.learn(total_timesteps=total_steps, callback=checkpoint_callback)
 
@@ -252,7 +292,7 @@ def main():
 
     finally:
 
-        # Fecha o ambiente com proteção para que uma queda do CARLA não impeça a geração dos gráficos
+        # O close fica protegido para uma queda do CARLA não impedir a geração dos gráficos
         print("\nLimpando atores e encerrando conexão com o CARLA...")
         try:
 
@@ -262,7 +302,7 @@ def main():
 
             print(f"Aviso ao encerrar o CARLA (seguindo para salvar gráficos): {erro}")
 
-        # Gera, salva e exibe os gráficos automaticamente
+        # Gera, salva e mostra os gráficos
         plotar_resultados(caminho_csv, caminho_grafico, caminho_sucesso, caminho_distancia, run_id)
 
 if __name__ == '__main__':
