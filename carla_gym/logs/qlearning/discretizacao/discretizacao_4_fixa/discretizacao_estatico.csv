@@ -1,0 +1,4 @@
+tamanho_celula,limite_passos,num_estados,passos_otimos,distancia_bfs_m,erro_comprimento_pct,erro_origem_m,erro_destino_m,erro_quant_medio_m,erro_quant_p95_m,celulas_ambiguas,celulas_juncao,n_caminhos_otimos,bfs_nos_expandidos,bfs_tempo_ms,bfs_mapa_nos_expandidos,distancia_media_ao_destino,distancia_max_ao_destino,rota_ppo_passos,rota_ppo_valida,rota_ppo_e_otima,rota_ppo_igual_bfs
+5.0,600,635,25,125.0,4.166666666666666,1.4071907997131348,2.667564630508423,1.3154626748259546,2.5056604372209663,8,153,2,83,0.1068599699965489,635,74.52681388012618,157,25,True,True,False
+10.0,300,293,13,130.0,8.333333333333332,4.759536266326904,4.263413429260254,2.5999253055722313,4.469987035502423,8,55,1,41,0.03354018499976519,293,33.965753424657535,60,13,True,True,True
+15.0,200,186,9,135.0,12.5,4.759536266326904,6.547727584838867,3.9702905073399064,7.066894561312051,7,43,1,28,0.023730009997962043,186,22.356756756756756,39,9,True,True,True

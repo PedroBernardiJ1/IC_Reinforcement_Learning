@@ -3,7 +3,6 @@ from gymnasium import spaces
 from collections import deque
 import carla
 import numpy as np
-import random
 import time
 
 class CarlaGridEnv(gym.Env):
@@ -78,12 +77,16 @@ class CarlaGridEnv(gym.Env):
 
     def _calcular_ponto_objetivo(self, origem_loc, distancia_alvo):
 
-        # Segue a pista a partir da origem de forma determinística
+        # Segue a pista a partir da origem de forma determinística (mesma regra do PPO) e devolve o ponto final.
+        # Também guarda a rota inteira em self.rota_waypoints, usada nas métricas da discretização
         wp = self.map.get_waypoint(
             origem_loc, project_to_road=True, lane_type=carla.LaneType.Driving
         )
         distancia_acumulada = 0.0
         passo = 2.0
+
+        # Guarda a rota inteira (mesma regra do PPO) para depois ver por quais células ela passa
+        rota = [wp]
 
         while distancia_acumulada < distancia_alvo:
 
@@ -91,13 +94,16 @@ class CarlaGridEnv(gym.Env):
             if not proximos:
                 break
 
-            # Ordena ramificações por coordenada para garantir o mesmo destino nos dois cenários
+            # Ordena ramificações por coordenada para garantir o mesmo destino no Q-Learning e no PPO
             proximos.sort(
                 key=lambda w: (round(w.transform.location.x, 2), round(w.transform.location.y, 2))
             )
             proximo_wp = proximos[0]
             distancia_acumulada += wp.transform.location.distance(proximo_wp.transform.location)
             wp = proximo_wp
+            rota.append(wp)
+
+        self.rota_waypoints = rota
 
         return wp.transform.location
 
@@ -146,7 +152,7 @@ class CarlaGridEnv(gym.Env):
 
     def _construir_grid(self):
 
-        # Gera waypoints a cada 2m nas pistas de direção para cobrir todas as ruas, sem buracos
+        # Gera waypoints a cada 2m nas faixas de rodagem (LaneType.Driving) para cobrir todas as ruas, sem buracos
         waypoints = [
             wp for wp in self.map.generate_waypoints(2.0)
             if wp.lane_type == carla.LaneType.Driving
@@ -158,6 +164,8 @@ class CarlaGridEnv(gym.Env):
         # Alinha automaticamente a grade aos eixos principais das ruas do mapa
         base_x = self._otimizar_deslocamento_grade([p.x for p in pontos_centrais])
         base_y = self._otimizar_deslocamento_grade([p.y for p in pontos_centrais])
+        self.base_x = base_x
+        self.base_y = base_y
 
         # Agrupa pontos de linha central em células (gx, gy)
         pontos_por_celula = {}
@@ -213,13 +221,49 @@ class CarlaGridEnv(gym.Env):
             if len(componente) > len(maior_componente):
                 maior_componente = componente
 
-        # Ordena as células válidas
+        # Ordena as células válidas e dá um número a cada uma (esse número é o estado, a linha da Tabela Q)
         coords_validas = sorted(maior_componente)
         self.coord_para_loc = {c: celulas_loc[c] for c in coords_validas}
         self.coord_para_yaw = {c: celulas_yaw[c] for c in coords_validas}
         self.coord_para_id = {c: idx for idx, c in enumerate(coords_validas)}
         self.id_para_coord = {idx: c for idx, c in enumerate(coords_validas)}
         self.num_estados = len(coords_validas)
+
+        # --- Métricas de qualidade da discretização (usadas no experimento de tamanho de célula) ---
+
+        # Erro de quantização: distância de cada ponto da rua até a posição que representa a célula dele
+        self.erros_quantizacao = [
+            float(np.hypot(p.x - celulas_loc[c].x, p.y - celulas_loc[c].y))
+            for c in coords_validas for p in pontos_por_celula[c]
+        ]
+
+        # Células que juntam trechos de ruas diferentes (fora de cruzamento) e células que pegam cruzamento
+        self.celulas_ambiguas = 0
+        self.celulas_juncao = 0
+
+        for c in coords_validas:
+
+            ruas_fora_de_juncao = {w.road_id for w in wps_por_celula[c] if not w.is_junction}
+
+            if len(ruas_fora_de_juncao) >= 2:
+                self.celulas_ambiguas += 1
+
+            if any(w.is_junction for w in wps_por_celula[c]):
+                self.celulas_juncao += 1
+
+        # Células por onde a rota do PPO passa, na ordem e sem repetir (mesma projeção usada para montar o grid)
+        self.rota_celulas = []
+
+        for wp in self.rota_waypoints:
+
+            loc = self._obter_ponto_central_via(wp)
+            coord = (
+                int(round((loc.x - base_x) / self.tamanho_celula)),
+                int(round((loc.y - base_y) / self.tamanho_celula))
+            )
+
+            if not self.rota_celulas or self.rota_celulas[-1] != coord:
+                self.rota_celulas.append(coord)
 
         # Mapeia a origem e o destino compartilhados com o PPO para as células mais próximas do grid
         self.inicio_coord = min(
@@ -245,6 +289,7 @@ class CarlaGridEnv(gym.Env):
 
     def _calcular_distancia_bfs(self, origem, destino):
 
+        # Menor número de passos entre duas células (busca em largura); -1 se o destino não for alcançável
         distancias = {origem: 0}
         fila = deque([origem])
 
@@ -260,6 +305,174 @@ class CarlaGridEnv(gym.Env):
                     fila.append(vizinho)
 
         return -1
+
+    def calcular_caminho_bfs(self, origem, destino):
+
+        # Mesmo BFS de _calcular_distancia_bfs, mas devolvendo também o caminho, o custo (nós expandidos)
+        # e quantos caminhos mínimos diferentes existem
+        distancias = {origem: 0}
+        pais = {origem: None}
+        n_caminhos = {origem: 1}
+        fila = deque([origem])
+        expandidos = 0
+
+        while fila:
+
+            atual = fila.popleft()
+            expandidos += 1
+
+            # Todos os predecessores do destino já foram expandidos aqui, então a contagem de caminhos está completa
+            if atual == destino:
+                break
+
+            for dx, dy, _ in self.acoes.values():
+
+                vizinho = (atual[0] + dx, atual[1] + dy)
+
+                if vizinho not in self.coord_para_id:
+                    continue
+
+                if vizinho not in distancias:
+                    distancias[vizinho] = distancias[atual] + 1
+                    pais[vizinho] = atual
+                    n_caminhos[vizinho] = n_caminhos[atual]
+                    fila.append(vizinho)
+
+                elif distancias[vizinho] == distancias[atual] + 1:
+                    n_caminhos[vizinho] += n_caminhos[atual]
+
+        if destino not in distancias:
+            return {"caminho": [], "nos_expandidos": expandidos, "n_caminhos_otimos": 0}
+
+        caminho = []
+        no = destino
+
+        while no is not None:
+            caminho.append(no)
+            no = pais[no]
+
+        caminho.reverse()
+
+        return {"caminho": caminho, "nos_expandidos": expandidos, "n_caminhos_otimos": n_caminhos[destino]}
+
+    def distancias_ate(self, destino):
+
+        # Menor número de passos de CADA célula até o destino, com um BFS só (saindo do destino).
+        # Funciona porque no grid toda ligação é de mão dupla: se dá para ir de A a B, dá para voltar de B a A
+        distancias = {destino: 0}
+        fila = deque([destino])
+
+        while fila:
+            cx, cy = fila.popleft()
+            for dx, dy, _ in self.acoes.values():
+                vizinho = (cx + dx, cy + dy)
+                if vizinho in self.coord_para_id and vizinho not in distancias:
+                    distancias[vizinho] = distancias[(cx, cy)] + 1
+                    fila.append(vizinho)
+
+        return distancias
+
+    def _origens_sorteaveis(self):
+
+        # Células que podem ser origem na origem aleatória: todas as que alcançam o destino, menos o próprio destino.
+        # Ordenadas para o sorteio não depender da ordem interna do dicionário. Calculado uma vez e guardado
+        if getattr(self, "_cache_origens", None) is None:
+            alcancaveis = self.distancias_ate(self.destino_coord)
+            self._cache_origens = [c for c in sorted(alcancaveis) if c != self.destino_coord]
+
+        return self._cache_origens
+
+    def avaliar_politica_gulosa(self, q_table):
+
+        # Segue o argmax da Tabela Q a partir de TODAS as células e compara com o caminho ótimo do BFS.
+        # Usa só a lógica do grid (as mesmas regras de movimento do step), sem tocar no CARLA, então é instantâneo.
+        # Como o grid e a política gulosa são determinísticos, bater numa "parede" ou repetir uma célula
+        # significa que o agente ficaria preso para sempre: o teste para ali mesmo
+        otimos = self.distancias_ate(self.destino_coord)
+        resultados = []
+
+        for coord in sorted(self.coord_para_id):
+
+            if coord == self.destino_coord:
+                continue
+
+            estado_id = self.coord_para_id[coord]
+            atual = coord
+            visitadas = {coord}
+            passos = 0
+            motivo = "limite_de_passos"
+
+            while passos < self.max_steps:
+
+                dx, dy, _ = self.acoes[int(np.argmax(q_table[self.coord_para_id[atual]]))]
+                proxima = (atual[0] + dx, atual[1] + dy)
+                passos += 1
+
+                if proxima not in self.coord_para_id:
+                    motivo = "parede"
+                    break
+
+                atual = proxima
+
+                if atual == self.destino_coord:
+                    motivo = "sucesso"
+                    break
+
+                if atual in visitadas:
+                    motivo = "ciclo"
+                    break
+
+                visitadas.add(atual)
+
+            sucesso = motivo == "sucesso"
+            passos_otimos = otimos.get(coord, -1)
+
+            resultados.append({
+                "celula_x": coord[0],
+                "celula_y": coord[1],
+                "estado_id": estado_id,
+                "origem_fixa": coord == self.inicio_coord,
+                "explorada_no_treino": bool(np.any(q_table[estado_id] != 0.0)),  # Linha zerada = o treino nunca passou por ali
+                "motivo": motivo,
+                "sucesso": sucesso,
+                "passos": passos,
+                "passos_otimos": passos_otimos,
+                "passos_extras": (passos - passos_otimos) if sucesso else ""
+            })
+
+        return resultados
+
+    def exportar_geometria(self):
+
+        # O que define o grid, para salvar junto da Tabela Q (a linha i da tabela é a célula coords[i]).
+        # As ligações não precisam ser salvas: no grid elas saem direto das células (vizinhas N/S/L/O)
+        return {
+            "tamanho_celula": np.float64(self.tamanho_celula),
+            "coords": np.array([self.id_para_coord[i] for i in range(self.num_estados)], dtype=np.int64),
+            "inicio_coord": np.array(self.inicio_coord, dtype=np.int64),
+            "destino_coord": np.array(self.destino_coord, dtype=np.int64)
+        }
+
+    def comparar_geometria(self, geometria):
+
+        # Lista as diferenças entre o grid salvo com uma Tabela Q e o grid atual (lista vazia = compatível)
+        atual = self.exportar_geometria()
+        diferencas = []
+
+        if float(geometria["tamanho_celula"]) != float(atual["tamanho_celula"]):
+            diferencas.append(
+                f"tamanho da célula ({float(geometria['tamanho_celula'])} m no arquivo x {float(atual['tamanho_celula'])} m agora)"
+            )
+
+        for chave, descricao in (
+            ("coords", "células do grid"),
+            ("inicio_coord", "célula de origem"),
+            ("destino_coord", "célula de destino")
+        ):
+            if not np.array_equal(geometria[chave], atual[chave]):
+                diferencas.append(descricao)
+
+        return diferencas
 
     def definir_modo_visual(self, ativo=True):
 
@@ -322,22 +535,18 @@ class CarlaGridEnv(gym.Env):
         super().reset(seed=seed)
         self.current_step = 0
 
-        # --- ESCOLHA UMA DAS DUAS OPÇÕES A SEGUIR ---
-
-        # Origem Fixa - Sempre no mesmo ponto (padronizado com o PPO)
+        # Onde o episódio começa (escolhido por quem chama, via options):
+        #   options={"inicio_coord": (gx, gy)}  -> a célula pedida
+        #   options={"origem_aleatoria": True}  -> uma célula sorteada entre as que alcançam o destino
+        #   sem options                         -> a origem fixa (padronizada com o PPO)
+        # O sorteio usa self.np_random, controlado pela semente de env.reset(seed=...): mesma semente = mesmos sorteios
         if options and "inicio_coord" in options:
-            self.coord_atual = options["inicio_coord"]
+            self.coord_atual = tuple(options["inicio_coord"])
+        elif options and options.get("origem_aleatoria"):
+            candidatos = self._origens_sorteaveis()
+            self.coord_atual = candidatos[int(self.np_random.integers(len(candidatos)))]
         else:
             self.coord_atual = self.inicio_coord
-
-        # Origem Aleatória - Sorteia qualquer rua válida do mapa
-        # if options and "inicio_coord" in options:
-        #     self.coord_atual = options["inicio_coord"]
-        # else:
-        #     candidatos = [c for c in self.coord_para_id if c != self.destino_coord]
-        #     self.coord_atual = random.choice(candidatos)
-
-        # ------------------------------------------------------------
 
         loc_inicial = self.coord_para_loc[self.coord_atual]
         self.yaw_atual = self.coord_para_yaw[self.coord_atual]
@@ -365,8 +574,8 @@ class CarlaGridEnv(gym.Env):
 
         # Verifica se a célula vizinha é uma rua válida do grid
         if proxima_coord not in self.coord_para_id:
-            
-            # Penalidade estilo Táxi por tentar sair da pista / bater na parede
+
+            # Penalidade estilo Táxi por tentar sair da pista / bater na parede (o carro fica na mesma célula)
             reward = -10.0
 
             if self.modo_visual:
@@ -460,4 +669,44 @@ class CarlaGridEnv(gym.Env):
         settings = self.world.get_settings()
         settings.synchronous_mode = False
         self.world.apply_settings(settings)
+
+def resumir_avaliacao(resultados):
+
+    # Resume o resultado de avaliar_politica_gulosa() em poucos números
+    total = len(resultados)
+    sucessos = [r for r in resultados if r["sucesso"]]
+    otimas = [r for r in sucessos if r["passos_extras"] == 0]
+
+    motivos = {}
+    for r in resultados:
+        motivos[r["motivo"]] = motivos.get(r["motivo"], 0) + 1
+
+    return {
+        "celulas_avaliadas": total,
+        "sucesso_pct": 100.0 * len(sucessos) / max(1, total),
+        "otimas_pct": 100.0 * len(otimas) / max(1, total),
+        "passos_extras_medio": float(np.mean([r["passos_extras"] for r in sucessos])) if sucessos else float("nan"),
+        "exploradas_pct": 100.0 * sum(r["explorada_no_treino"] for r in resultados) / max(1, total),
+        "motivos": motivos,
+        "origem_fixa": next((r for r in resultados if r["origem_fixa"]), None)
+    }
+
+def imprimir_resumo_avaliacao(resumo):
+
+    origem = resumo["origem_fixa"]
+
+    if origem is not None:
+        status = "chegou" if origem["sucesso"] else f"NÃO chegou ({origem['motivo']})"
+        print(f"Saindo da origem fixa: {status} em {origem['passos']} passos (ótimo: {origem['passos_otimos']})")
+
+    print(
+        f"Saindo de cada uma das {resumo['celulas_avaliadas']} células: "
+        f"{resumo['sucesso_pct']:.1f}% chegam ao destino | "
+        f"{resumo['otimas_pct']:.1f}% pelo caminho ótimo | "
+        f"passos extras médios (entre as que chegam): {resumo['passos_extras_medio']:.2f}"
+    )
+    print(
+        f"Células que o treino chegou a visitar: {resumo['exploradas_pct']:.1f}% | "
+        f"Como terminaram: {resumo['motivos']}"
+    )
         
