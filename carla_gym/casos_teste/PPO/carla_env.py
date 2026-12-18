@@ -81,7 +81,7 @@ class CarlaEnv(gym.Env):
         # --- Recompensa (valores crus: o step multiplica tudo por escala_recompensa no final) ---
 
         self.peso_progresso = 1.0   # Por metro avançado ao longo da rota
-        self.custo_tempo = 0.8      # Por segundo. Com o progresso valendo 1.0/m, só compensa andar acima de ~3 km/h, então rastejar não paga
+        self.custo_tempo = 0.8      # Por segundo. Veio da época em que a rede controlava o acelerador (impedia rastejar); com o controlador P é quase uma constante por passo
         self.peso_lateral = 1.0     # Por segundo, cresce com o quadrado do afastamento do eixo da faixa
         self.peso_volante = 0.5     # Por unidade de variação do volante entre dois passos (é o que corta o zigue-zague)
 
@@ -134,11 +134,11 @@ class CarlaEnv(gym.Env):
         if self.desenhar_marcadores:
             self._desenhar_rota_e_objetivo()
 
-        # Gera Tráfego
+        # Traffic Manager: só dirige carros se o _gerar_trafego for descomentado no reset (hoje o tráfego está desligado)
         self.tm = self.client.get_trafficmanager(8000)
         self.tm.set_synchronous_mode(True)
 
-        self.npc_list = [] # Guarda os veículos aleatórios
+        self.npc_list = [] # Guarda os veículos de tráfego (NPCs)
 
         # Espaços do Gymnasium
         # Ação contínua com um único valor: o volante (-1 a 1). Acelerador e freio não são mais decisão da rede
@@ -178,6 +178,24 @@ class CarlaEnv(gym.Env):
         self.steer_anterior = 0.0
         self.stagnation_steps = 0   # Passos seguidos com o carro quase parado
         self.wrong_way_steps = 0    # Passos seguidos desalinhado (evita encerrar por 1 passo abrindo a curva)
+
+        # Métricas de qualidade da direção no episódio (só medem, não entram na recompensa)
+        self.soma_erro_lateral = 0.0
+        self.erro_lateral_max = 0.0
+        self.n_medicoes_laterais = 0
+        self.soma_variacao_volante = 0.0
+
+        # Contador de passos de toda a vida do treino (o script de treino o acerta para o num_timesteps do PPO,
+        # e ele vai para o CSV do Monitor: é o que permite emendar a curva de um treino retomado)
+        self.passos_globais = 0
+
+        # Quanto tempo esperar a imagem da câmera antes de concluir que o servidor travou (sem isso o treino congela)
+        self.timeout_sensor = 10.0
+
+        # Clima que o servidor tinha ao abrir o ambiente: a avaliação pode trocar o clima, e ele é devolvido no close(),
+        # senão o próximo treino rodaria com a chuva que sobrou da avaliação
+        self.clima_inicial = self.world.get_weather()
+        self.clima_alterado = False
 
     def _calcular_rota_e_objetivo(self, origem_loc, distancia_alvo):
 
@@ -279,7 +297,7 @@ class CarlaEnv(gym.Env):
 
     def _localizar_na_rota(self, loc):
 
-        # Procura o ponto da rota mais próximo só numa janela em volta do último índice.
+        # Procura o ponto da rota mais próximo só numa janela em volta do último índice (10 m para trás e 40 m para frente).
         # Assim a busca nunca "pula" para outro trecho da rota que passe perto (como no cruzamento).
         ini = max(0, self.idx_rota - 20)
         fim = min(len(self.ref_pos), self.idx_rota + 80)
@@ -289,7 +307,8 @@ class CarlaEnv(gym.Env):
         idx = ini + int(np.argmin(dx * dx + dy * dy))
         self.idx_rota = idx
 
-        # Vetor do ponto da rota até o carro, separado em lateral (para o lado) e longitudinal (ao longo da pista)
+        # Vetor do ponto da rota até o carro, separado em lateral (para o lado) e longitudinal (ao longo da pista).
+        # O lateral sai sem sinal: diz o quanto o carro está fora do eixo, mas não para qual lado
         tx, ty = self.ref_dir[idx]
         ex = loc.x - self.ref_pos[idx, 0]
         ey = loc.y - self.ref_pos[idx, 1]
@@ -342,7 +361,17 @@ class CarlaEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
 
+        # options (opcional, usado só na avaliação) aceita:
+        #   "deslocamento_lateral": metros para a direita (+) ou esquerda (-) do spawn fixo
+        #   "desvio_yaw": graus somados à direção do carro na largada (+ aponta para a direita)
+        #   "clima": nome de um preset de carla.WeatherParameters (ex.: "WetCloudyNoon", "ClearSunset")
+        # Sem options o episódio é idêntico ao do treino
         super().reset(seed=seed)
+        options = options or {}
+
+        # O clima vem primeiro: um nome errado dá erro antes de o carro atual ser destruído
+        self._aplicar_clima(options.get("clima"))
+
         self.current_step = 0
         self.stagnation_steps = 0
         self.wrong_way_steps = 0
@@ -351,6 +380,10 @@ class CarlaEnv(gym.Env):
         self.soma_velocidade = 0.0
         self.steer_anterior = 0.0
         self.idx_rota = 0
+        self.soma_erro_lateral = 0.0
+        self.erro_lateral_max = 0.0
+        self.n_medicoes_laterais = 0
+        self.soma_variacao_volante = 0.0
         self._limpar_atores()
         self.collision_history.clear()
 
@@ -359,11 +392,14 @@ class CarlaEnv(gym.Env):
 
         # -------------------------------------- ESCOLHA UMA DAS DUAS OPÇÕES A SEGUIR --------------------------------------
 
-        # 1 - Spawn Fixo - Sempre no mesmo ponto (padronizado com o Q-Learning)
-        spawn_point = self.spawn_fixo
+        # 1 - Spawn Fixo - Sempre no mesmo ponto (padronizado com o Q-Learning), com perturbação opcional da avaliação
+        spawn_point = self._ponto_de_partida(
+            options.get("deslocamento_lateral", 0.0), options.get("desvio_yaw", 0.0)
+        )
 
         # 2 - Spawn Aleatório - Usar depois que aprender a andar reto (evita overfitting).
         # Atenção: a rota de referência é calculada a partir do spawn fixo, então aqui também seria preciso recalculá-la
+        # (e o _localizar_na_rota assume que o carro começa no início dessa rota)
         # spawn_point = random.choice(self.spawn_points)
 
         # -----------------------------------------------------------------------------------------------------------------
@@ -384,10 +420,8 @@ class CarlaEnv(gym.Env):
             self._atualizar_espectador()
 
         # Dois ticks para a suspensão assentar; o frame do primeiro é descartado
-        self.world.tick()
-        _ = self._obter_imagem()
-        self.world.tick()
-        frame = self._obter_imagem()
+        _ = self._obter_imagem(self.world.tick())
+        frame = self._obter_imagem(self.world.tick())
 
         # Sem histórico no começo: o primeiro frame preenche todas as posições da pilha
         self.frames.clear()
@@ -407,6 +441,7 @@ class CarlaEnv(gym.Env):
     def step(self, action):
 
         self.current_step += 1
+        self.passos_globais += 1
 
         # Direção: a rede manda um valor em [-1, 1], mas só usamos metade do curso do volante.
         # Depois um filtro mistura com o volante do passo anterior, o que tira o tremor da exploração aleatória.
@@ -414,6 +449,7 @@ class CarlaEnv(gym.Env):
         steer = (1.0 - self.fator_filtro_volante) * self.steer_anterior + self.fator_filtro_volante * steer_cmd
         variacao_volante = abs(steer - self.steer_anterior)
         self.steer_anterior = steer
+        self.soma_variacao_volante += variacao_volante
 
         # Velocidade: controlador P simples em torno da velocidade alvo.
         # Sem freio, porque a Town01 é plana e soltar o acelerador já basta.
@@ -425,11 +461,10 @@ class CarlaEnv(gym.Env):
         control = carla.VehicleControl(throttle=throttle, steer=steer, brake=0.0)
         self.vehicle.apply_control(control)
 
-        # O mesmo comando vale por repeticao_acao ticks. Um frame chega por tick, então a fila é esvaziada a cada um
+        # O mesmo comando vale por repeticao_acao ticks. A câmera manda uma imagem por tick, e cada uma é retirada da fila na hora
         for _ in range(self.repeticao_acao):
 
-            self.world.tick()
-            imagem = self.image_queue.get()
+            imagem = self._esperar_imagem(self.world.tick())
 
             # A câmera do servidor só acompanha o carro no modo visual (economiza CPU durante o treino)
             if self.modo_visual:
@@ -457,10 +492,55 @@ class CarlaEnv(gym.Env):
             "checkpoints_alcancados": int(self.checkpoint_atual),
             "distancia_percorrida": float(self.distancia_percorrida),
             "velocidade_media_kmh": float(self.soma_velocidade / max(1, self.current_step)),
-            "motivo_termino": motivo_termino
+            "motivo_termino": motivo_termino,
+            "erro_lateral_medio_m": float(self.soma_erro_lateral / max(1, self.n_medicoes_laterais)),
+            "erro_lateral_max_m": float(self.erro_lateral_max),
+            "variacao_volante_media": float(self.soma_variacao_volante / max(1, self.current_step)),
+            "tempo_simulado_s": float(self.current_step * self.dt_politica),
+            "passo_global": int(self.passos_globais)
         }
 
         return observation, reward, terminated, truncated, info
+
+    def _ponto_de_partida(self, deslocamento_lateral=0.0, desvio_yaw=0.0):
+
+        # Sem perturbação: exatamente o spawn fixo de sempre
+        if deslocamento_lateral == 0.0 and desvio_yaw == 0.0:
+            return self.spawn_fixo
+
+        # Desloca a largada para o lado (vetor "direita" do próprio spawn) e gira o carro um pouco.
+        # Serve para testar se a rede segue a pista ou só repete o caminho que decorou
+        base = self.spawn_fixo
+        direita = base.get_right_vector()
+
+        local = carla.Location(
+            x=base.location.x + direita.x * float(deslocamento_lateral),
+            y=base.location.y + direita.y * float(deslocamento_lateral),
+            z=base.location.z
+        )
+        rotacao = carla.Rotation(
+            pitch=base.rotation.pitch,
+            yaw=base.rotation.yaw + float(desvio_yaw),
+            roll=base.rotation.roll
+        )
+
+        return carla.Transform(local, rotacao)
+
+    def _aplicar_clima(self, nome_clima=None):
+
+        if nome_clima:
+
+            if not hasattr(carla.WeatherParameters, nome_clima):
+                raise ValueError(f"Clima '{nome_clima}' não existe em carla.WeatherParameters")
+
+            self.world.set_weather(getattr(carla.WeatherParameters, nome_clima))
+            self.clima_alterado = True
+
+        elif self.clima_alterado:
+
+            # Episódio sem clima pedido depois de um com clima trocado: volta ao clima original
+            self.world.set_weather(self.clima_inicial)
+            self.clima_alterado = False
 
     def _configurar_camera(self):
 
@@ -496,9 +576,27 @@ class CarlaEnv(gym.Env):
 
         return array
 
-    def _obter_imagem(self):
+    def _esperar_imagem(self, frame):
 
-        return self._converter_imagem(self.image_queue.get())
+        # Espera a imagem do frame que o world.tick() acabou de simular.
+        # - timeout: se a câmera parar de mandar imagens (servidor travado ou caído), vira um erro em vez de congelar
+        # - número do frame: uma imagem atrasada que sobrou na fila é jogada fora, em vez de ir para a rede no lugar da atual
+        while True:
+
+            try:
+                imagem = self.image_queue.get(timeout=self.timeout_sensor)
+            except queue.Empty:
+                raise RuntimeError(
+                    f"A câmera não entregou o frame {frame} em {self.timeout_sensor:g}s "
+                    f"(o servidor CARLA caiu ou travou?)"
+                ) from None
+
+            if imagem.frame >= frame:
+                return imagem
+
+    def _obter_imagem(self, frame):
+
+        return self._converter_imagem(self._esperar_imagem(frame))
 
     def _empilhar_frame(self, frame):
 
@@ -543,6 +641,11 @@ class CarlaEnv(gym.Env):
         idx, dist_center, s_atual = self._localizar_na_rota(loc)
         limite_faixa = float(self.ref_limite[idx])
 
+        # Métrica de centralização do episódio (medida antes das condições de parada, para contar também a saída de faixa)
+        self.soma_erro_lateral += dist_center
+        self.erro_lateral_max = max(self.erro_lateral_max, dist_center)
+        self.n_medicoes_laterais += 1
+
         # Alinhamento entre o carro e a direção da pista (produto escalar 2D entre -1 e 1)
         tx, ty = self.ref_dir[idx]
         veh_norm = np.hypot(veh_fwd.x, veh_fwd.y) + 1e-6
@@ -563,7 +666,8 @@ class CarlaEnv(gym.Env):
         else:
             self.wrong_way_steps = 0
 
-        # Estagnação usa a velocidade real do carro (a projetada na pista zera em curva fechada, mesmo com ele andando)
+        # Estagnação usa a velocidade real do carro (a projetada na pista zera em curva fechada, mesmo com ele andando).
+        # Com o controlador P cuidando da velocidade, isso quase nunca acontece: fica como proteção
         if v_kmh < 1.5:
 
             self.stagnation_steps += 1
@@ -597,7 +701,7 @@ class CarlaEnv(gym.Env):
                 self.checkpoint_atual += 1
                 bonus_checkpoint = float(self.recompensa_checkpoint)
 
-        # Termos de custo, todos proporcionais ao tempo do passo para não mudarem se a repetição de ação mudar
+        # Custos de tempo e de afastamento lateral, proporcionais à duração do passo para não mudarem se a repetição de ação mudar
         custo_tempo = self.custo_tempo * self.dt_politica
         penalidade_lateral = self.peso_lateral * self.dt_politica * (dist_center / limite_faixa) ** 2
 
@@ -618,7 +722,7 @@ class CarlaEnv(gym.Env):
 
         transform = self.vehicle.get_transform()
 
-        # Posição 5 metros atrás e 2.5 metros acima do teto do carro
+        # Posição 5 metros atrás e 2.5 metros acima da base do carro
         nova_posicao = transform.location + carla.Location(z=2.5) - transform.get_forward_vector() * 5.0
 
         # Coloca a câmera do servidor para acompanhar o carro
@@ -661,7 +765,7 @@ class CarlaEnv(gym.Env):
                 sensor.stop()
                 sensor.destroy()
 
-        # Remove os outros veículos
+        # Remove os veículos de tráfego (NPCs)
         for npc in self.npc_list:
 
             if npc.is_alive:
@@ -683,6 +787,11 @@ class CarlaEnv(gym.Env):
     def close(self):
 
         self._limpar_atores()
+
+        # Devolve ao servidor o clima que ele tinha quando o ambiente foi aberto
+        if self.clima_alterado:
+            self.world.set_weather(self.clima_inicial)
+            self.clima_alterado = False
 
         settings = self.world.get_settings()
         settings.synchronous_mode = False

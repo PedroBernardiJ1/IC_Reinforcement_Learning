@@ -1,36 +1,20 @@
 import time
-from pathlib import Path
 from stable_baselines3 import PPO
-from carla_env import CarlaEnv  # Importa a classe criada na mesma pasta
+from config_ppo import DIR_CHECKPOINTS, run_id_do_checkpoint, pasta_logs_do_checkpoint
+from avaliacao_ppo import CENARIOS_AVALIACAO, DESCRICOES_MOTIVO, criar_ambiente, modelo_compativel, rodar_episodio
 
-# Acha a raiz do repositório (carla_gym) sozinho
-RAIZ_PROJETO = Path(__file__).resolve().parents[2]
-DIR_CHECKPOINTS = RAIZ_PROJETO / "checkpoints" / "ppo"
+# Demonstração VISUAL de um modelo. Para comparar todos os checkpoints de um treino e escolher o melhor,
+# use o avaliar_checkpoints_PPO.py (roda sem câmera do espectador e salva tudo em CSV)
 
-# Parâmetros compartilhados do experimento (manter idênticos ao treino e ao Q-Learning)
-INDICE_SPAWN = 0
-DISTANCIA_OBJETIVO = 120.0
-RECOMPENSA_OBJETIVO = 500.0
+# --- ESCOLHA QUAIS CONDIÇÕES DE LARGADA ASSISTIR ---
 
-# Parâmetros dos checkpoints intermediários (manter idênticos ao treino do PPO)
-INTERVALO_CHECKPOINT = 15.0
-RECOMPENSA_CHECKPOINT = 15.0
+# 1 - Todas as condições (nominal, largada deslocada/girada e clima diferente)
+CENARIOS = CENARIOS_AVALIACAO
 
-# Parâmetros de controle e observação (só do PPO, manter idênticos ao treino: o modelo foi treinado com eles)
-VELOCIDADE_ALVO_KMH = 20.0  # Velocidade que o controlador do ambiente tenta manter (a rede cuida só do volante)
-REPETICAO_ACAO = 2          # Ticks do CARLA que cada decisão da rede dura (2 ticks = 0.1s)
-N_FRAMES = 4                # Quantas imagens seguidas a rede enxerga (muda o tamanho da entrada da CNN)
-ESCALA_RECOMPENSA = 0.1     # Mesma escala do treino, para a recompensa total daqui ser comparável com a dos gráficos
+# 2 - Só o episódio do treino (o CARLA síncrono é determinístico: repetir esse episódio dá sempre o mesmo resultado)
+# CENARIOS = CENARIOS_AVALIACAO[:1]
 
-# Texto legível para cada código de término que o ambiente devolve
-DESCRICOES_MOTIVO = {
-    "sucesso": "OBJETIVO ATINGIDO!",
-    "tempo_esgotado": "Limite de tempo atingido!",
-    "colisao": "Encerrado por COLISÃO",
-    "fora_da_faixa": "Encerrado por SAIR DA FAIXA/ROTA",
-    "contramao": "Encerrado por CONTRAMÃO / DESALINHAMENTO",
-    "estagnacao": "Encerrado por ESTAGNAÇÃO (carro quase parado)"
-}
+# ----------------------------------------------------
 
 def encontrar_modelo_mais_recente():
 
@@ -53,6 +37,7 @@ def main():
 
     # 2 - Carrega um checkpoint específico manualmente (troque o nome conforme desejado)
     # caminho_modelo = DIR_CHECKPOINTS / "modelo_ppo_1_final.zip"
+    # caminho_modelo = DIR_CHECKPOINTS / "treinos_antigos" / "modelo_ppo_8_final.zip"   # Treinos de antes da reorganização
 
     # --------------------------------------------
 
@@ -61,99 +46,55 @@ def main():
 
     print("Iniciando ambiente CARLA para visualização...")
 
-    # modo_visual=True liga a câmera do espectador; desenhar_marcadores=False mantém a visão limpa, igual ao treino
-    env = CarlaEnv(
-        indice_spawn=INDICE_SPAWN,
-        distancia_objetivo=DISTANCIA_OBJETIVO,
-        recompensa_objetivo=RECOMPENSA_OBJETIVO,
-        intervalo_checkpoint=INTERVALO_CHECKPOINT,
-        recompensa_checkpoint=RECOMPENSA_CHECKPOINT,
-        modo_visual=True,
-        desenhar_marcadores=False,
-        velocidade_alvo_kmh=VELOCIDADE_ALVO_KMH,
-        repeticao_acao=REPETICAO_ACAO,
-        n_frames=N_FRAMES,
-        escala_recompensa=ESCALA_RECOMPENSA
+    # modo_visual=True liga a câmera do espectador (não muda o que a rede enxerga)
+    env = criar_ambiente(
+        run_id_do_checkpoint(caminho_modelo), modo_visual=True, pasta_logs=pasta_logs_do_checkpoint(caminho_modelo)
     )
 
-    # Quantidade de episódios completos para assistir na demonstração
-    num_episodios = 5
-    sucessos = 0
-    distancias_percorridas = []
-    total_checkpoints = len(env.checkpoints)
+    resultados = []
 
     try:
 
-        # Barra modelo antigo (volante + acelerador, uma imagem só) antes de o predict estourar um erro de dimensão difícil de entender.
-        # O SB3 guarda a imagem com os canais na frente, então o menor valor do shape é a quantidade de canais
-        canais_modelo = min(modelo.observation_space.shape)
-        canais_env = env.observation_space.shape[-1]
+        compativel, detalhe = modelo_compativel(modelo, env)
 
-        if canais_modelo != canais_env or modelo.action_space.shape != env.action_space.shape:
-
+        if not compativel:
             print(
-                f"\nO modelo '{caminho_modelo.name}' não combina com o ambiente atual "
-                f"(canais de imagem: {canais_modelo} no modelo x {canais_env} no ambiente | "
-                f"ação: {modelo.action_space.shape} no modelo x {env.action_space.shape} no ambiente).\n"
+                f"\nO modelo '{caminho_modelo.name}' não combina com o ambiente atual ({detalhe}).\n"
                 f"Provavelmente é um modelo treinado antes das mudanças no carla_env, ou o N_FRAMES está diferente do treino. "
                 f"Escolha um checkpoint novo (opção 2 acima)."
             )
             return
 
-        for ep in range(1, num_episodios + 1):
+        for ep, cenario in enumerate(CENARIOS, start=1):
 
-            print(f"\n--- Episódio de avaliação {ep}/{num_episodios} ---")
-            obs, _ = env.reset()
-            terminou = False
-            passos = 0
-            recompensa_total = 0.0
-            sucesso_ep = False
-            dist_final = 0.0
-            dist_percorrida_ep = 0.0
-            checkpoints_ep = 0
-            vel_media_ep = 0.0
-            motivo_codigo = "em_andamento"
+            print(f"\n--- Episódio de avaliação {ep}/{len(CENARIOS)} | condição: {cenario['nome']} ---")
+            r = rodar_episodio(modelo, env, cenario)
+            resultados.append(r)
 
-            while not terminou:
-
-                # deterministic=True desliga o ruído aleatório de exploração (equivalente a epsilon = 0)
-                acao, _ = modelo.predict(obs, deterministic=True)
-                obs, recompensa, terminated, truncated, info = env.step(acao)
-
-                recompensa_total += recompensa
-                passos += 1
-                sucesso_ep = info.get("is_success", False)
-                dist_final = info.get("dist_objetivo", 0.0)
-                dist_percorrida_ep = info.get("distancia_percorrida", 0.0)
-                checkpoints_ep = info.get("checkpoints_alcancados", 0)
-                vel_media_ep = info.get("velocidade_media_kmh", 0.0)
-                motivo_codigo = info.get("motivo_termino", motivo_codigo)
-                terminou = terminated or truncated
-
-            if sucesso_ep:
-                sucessos += 1
-
-            motivo = DESCRICOES_MOTIVO.get(motivo_codigo, f"Encerrado ({motivo_codigo})")
-            distancias_percorridas.append(dist_percorrida_ep)
-            duracao_seg = passos * env.dt_politica  # Cada passo da rede dura repeticao_acao ticks de 0.05s no modo síncrono
-
+            motivo = DESCRICOES_MOTIVO.get(r["motivo"], f"Encerrado ({r['motivo']})")
             print(
                 f"Fim do episódio {ep} | {motivo}\n"
-                f"Passos: {passos} (~{duracao_seg:.1f}s simulados) | "
-                f"Distância percorrida: {dist_percorrida_ep:.1f}m | "
-                f"Velocidade média: {vel_media_ep:.1f} km/h | "
-                f"Checkpoints: {checkpoints_ep}/{total_checkpoints} | "
-                f"Distância final ao alvo: {dist_final:.1f}m | "
-                f"Recompensa total: {recompensa_total:.2f}"
+                f"Passos: {r['passos']} (~{r['tempo_s']:.1f}s simulados) | "
+                f"Distância percorrida: {r['distancia_percorrida_m']:.1f}m | "
+                f"Velocidade média: {r['velocidade_media_kmh']:.1f} km/h | "
+                f"Checkpoints: {r['checkpoints_alcancados']}/{len(env.checkpoints)} | "
+                f"Distância final ao alvo: {r['dist_final_objetivo_m']:.1f}m\n"
+                f"Erro lateral médio/máximo: {r['erro_lateral_medio_m']:.2f}m / {r['erro_lateral_max_m']:.2f}m | "
+                f"Variação média do volante: {r['variacao_volante_media']:.4f} | "
+                f"Recompensa total: {r['recompensa_total']:.2f}"
             )
             time.sleep(2.0)  # Pausa curta antes de reposicionar o carro para o próximo episódio
 
-        taxa_sucesso = (sucessos / num_episodios) * 100.0
-        media_distancia = sum(distancias_percorridas) / len(distancias_percorridas)
+        sucessos = sum(r["sucesso"] for r in resultados)
         print(
-            f"\nResumo da avaliação: {sucessos}/{num_episodios} sucessos ({taxa_sucesso:.1f}%) | "
-            f"Distância média percorrida: {media_distancia:.1f}m"
+            f"\nResumo da avaliação: {sucessos}/{len(resultados)} condições com sucesso "
+            f"({100.0 * sucessos / len(resultados):.1f}%) | "
+            f"Distância média percorrida: {sum(r['distancia_percorrida_m'] for r in resultados) / len(resultados):.1f}m | "
+            f"Erro lateral médio: {sum(r['erro_lateral_medio_m'] for r in resultados) / len(resultados):.2f}m"
         )
+
+        for r in resultados:
+            print(f"  {r['cenario']:<18} {'SUCESSO' if r['sucesso'] else r['motivo']}")
 
     except KeyboardInterrupt:
 

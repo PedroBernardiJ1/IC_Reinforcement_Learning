@@ -11,7 +11,7 @@ __pycache__/
 .ipynb_checkpoints/
 
 # Checkpoints pesados do PPO
-carla_gym/checkpoints/ppo/*.zip
+carla_gym/checkpoints/ppo/**/*.zip
 
 # Descomente abaixo se NÃO quiser versionar gráficos, CSVs ou tabelas Q
 # carla_gym/logs/
