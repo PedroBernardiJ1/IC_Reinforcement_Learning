@@ -37,7 +37,7 @@ HIPERPARAMETROS_PPO = {
     "learning_rate": 0.0002,                   # Atualizações suaves na CNN
     "n_steps": 2048,                           # Passos coletados entre um update e outro (não é por episódio). Com 1024 o aprendizado ficou muito instável
     "batch_size": 256,                         # Com 64 o gradiente da CNN ficava muito ruidoso
-    "ent_coef": 0.0,                           # Em ação contínua a entropia só faz o desvio-padrão crescer, e o volante já tinha ruído demais
+    "ent_coef": 0.005,                         # Segura o desvio-padrão da exploração. Com 0.0 ele encolheu de 0.37 para 0.09 e o treino travou antes da curva (execução 1); com 0.01 ele não encolhia nunca (execuções antigas 3 e 4)
     "policy_kwargs": {"log_std_init": -1.0},   # Começa explorando com desvio de ~0.37 em vez de 1.0, bem menos volante aleatório
 }
 

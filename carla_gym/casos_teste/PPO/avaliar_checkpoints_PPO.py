@@ -3,7 +3,7 @@ import re
 import matplotlib.pyplot as plt
 import pandas as pd
 from stable_baselines3 import PPO
-from config_ppo import DIR_CHECKPOINTS, DIR_LOGS, run_id_do_checkpoint
+from config_ppo import DIR_CHECKPOINTS, DIR_LOGS, parametros_da_execucao, run_id_do_checkpoint
 from avaliacao_ppo import CAMPOS_EPISODIO, CENARIOS_AVALIACAO, criar_ambiente, modelo_compativel, rodar_episodio
 
 # Avalia TODOS os checkpoints de uma execução, com a política determinística e as mesmas condições de largada.
@@ -75,6 +75,8 @@ def resumir_e_plotar(caminho_csv, caminho_grafico, run_id):
     resumo = df.groupby(["passos_treino", "checkpoint"]).agg(
         sucesso_pct=("sucesso", lambda s: 100.0 * s.mean()),
         condicoes=("sucesso", "size"),
+        distancia_media_m=("distancia_percorrida_m", "mean"),
+        distancia_min_m=("distancia_percorrida_m", "min"),
         erro_lateral_medio_m=("erro_lateral_medio_m", "mean"),
         erro_lateral_max_m=("erro_lateral_max_m", "max"),
         variacao_volante_media=("variacao_volante_media", "mean"),
@@ -88,13 +90,17 @@ def resumir_e_plotar(caminho_csv, caminho_grafico, run_id):
     with pd.option_context("display.max_rows", None, "display.width", 200):
         print(resumo.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
 
-    # Melhor checkpoint: maior taxa de sucesso; no empate, o mais centralizado e depois o volante mais suave
+    # Melhor checkpoint: maior taxa de sucesso; no empate, o que vai mais longe, depois o mais centralizado e por fim o
+    # volante mais suave. A distância vem antes do erro lateral porque, enquanto ninguém chega ao destino (0% em todos),
+    # é ela que mostra qual checkpoint está mais perto de conseguir
     melhor = resumo.sort_values(
-        ["sucesso_pct", "erro_lateral_medio_m", "variacao_volante_media"], ascending=[False, True, True]
+        ["sucesso_pct", "distancia_media_m", "erro_lateral_medio_m", "variacao_volante_media"],
+        ascending=[False, False, True, True]
     ).iloc[0]
     print(
         f"\nMelhor checkpoint: {melhor['checkpoint']} ({int(melhor['passos_treino'])} passos) | "
-        f"sucesso {melhor['sucesso_pct']:.1f}% | erro lateral médio {melhor['erro_lateral_medio_m']:.3f}m"
+        f"sucesso {melhor['sucesso_pct']:.1f}% | distância média {melhor['distancia_media_m']:.1f}m | "
+        f"erro lateral médio {melhor['erro_lateral_medio_m']:.3f}m"
     )
 
     # Quais condições cada checkpoint falha (ajuda a ver o que a rede ainda não generaliza)
@@ -104,7 +110,7 @@ def resumir_e_plotar(caminho_csv, caminho_grafico, run_id):
         for cenario, quantidade in falhas.items():
             print(f"  {cenario:<18} {quantidade}")
 
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 11), sharex=True)
+    fig, (ax1, ax_dist, ax2, ax3) = plt.subplots(4, 1, figsize=(10, 14), sharex=True)
 
     ax1.plot(resumo["passos_treino"], resumo["sucesso_pct"], marker="o", color="green", label="Todas as condições")
     sucesso_nominal = df[df["cenario"] == "nominal"].groupby("passos_treino")["sucesso"].mean() * 100.0
@@ -118,6 +124,25 @@ def resumir_e_plotar(caminho_csv, caminho_grafico, run_id):
     ax1.set_title(f"Avaliação determinística dos checkpoints - PPO no CARLA (Town01) - Execução {run_id}")
     ax1.legend()
     ax1.grid(True)
+
+    # Distância percorrida: separa os checkpoints mesmo quando todos têm 0% de sucesso (até onde cada um chega na rota)
+    ax_dist.plot(resumo["passos_treino"], resumo["distancia_media_m"], marker="o", color="teal", label="Média das condições")
+    ax_dist.plot(
+        resumo["passos_treino"], resumo["distancia_min_m"], marker="o", color="teal", alpha=0.4,
+        label="Pior condição"
+    )
+    distancia_nominal = df[df["cenario"] == "nominal"].groupby("passos_treino")["distancia_percorrida_m"].mean()
+    if not distancia_nominal.empty:
+        ax_dist.plot(
+            distancia_nominal.index, distancia_nominal.values, marker="x", linestyle="--", color="gray",
+            label="Só a condição nominal"
+        )
+    distancia_objetivo = parametros_da_execucao(run_id)[0]["distancia_objetivo"]
+    ax_dist.axhline(distancia_objetivo, color="black", linestyle=":", alpha=0.6, label=f"Objetivo ({distancia_objetivo:g} m)")
+    ax_dist.set_ylabel("Distância percorrida (m)")
+    ax_dist.set_ylim(0, distancia_objetivo * 1.1)
+    ax_dist.legend(loc="lower right", bbox_to_anchor=(1.0, 0.5))  # Acima da metade do eixo e abaixo da linha do objetivo
+    ax_dist.grid(True)
 
     ax2.plot(resumo["passos_treino"], resumo["erro_lateral_medio_m"], marker="o", color="indigo", label="Médio")
     ax2.plot(resumo["passos_treino"], resumo["erro_lateral_max_m"], marker="o", color="purple", alpha=0.5, label="Máximo")

@@ -1,0 +1,59 @@
+{
+  "run_id": 1,
+  "criado_em": "2026-12-18T00:04:52",
+  "parametros_ambiente": {
+    "indice_spawn": 0,
+    "distancia_objetivo": 120.0,
+    "recompensa_objetivo": 500.0,
+    "intervalo_checkpoint": 15.0,
+    "recompensa_checkpoint": 15.0,
+    "velocidade_alvo_kmh": 20.0,
+    "repeticao_acao": 2,
+    "n_frames": 4,
+    "escala_recompensa": 0.1
+  },
+  "politica": "CnnPolicy",
+  "hiperparametros_ppo": {
+    "learning_rate": 0.0002,
+    "n_steps": 2048,
+    "batch_size": 256,
+    "n_epochs": 10,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_range": 0.2,
+    "ent_coef": 0.0,
+    "vf_coef": 0.5,
+    "max_grad_norm": 0.5,
+    "target_kl": null,
+    "use_sde": false,
+    "policy_kwargs": {
+      "log_std_init": -1.0
+    }
+  },
+  "total_steps": 350000,
+  "freq_checkpoint": 25000,
+  "segmentos": [
+    {
+      "inicio": "2026-12-18T00:04:52",
+      "retomado_de": null,
+      "semente": 0,
+      "passo_inicial": 0,
+      "episodios_no_csv_antes": 0,
+      "git": {
+        "commit": "e5ca6b4cc41ed6f098cdaf53f4e596b9b91594ea",
+        "arquivos_alterados_nao_commitados": []
+      },
+      "versoes": {
+        "python": "3.8.20",
+        "stable_baselines3": "2.4.1",
+        "torch": "2.4.1+cu121",
+        "gymnasium": "1.0.0",
+        "numpy": "1.24.4"
+      },
+      "status": "concluido",
+      "modelo_salvo": "modelo_ppo_1_final.zip",
+      "fim": "2026-12-18T08:25:25",
+      "passo_final": 350208
+    }
+  ]
+}
